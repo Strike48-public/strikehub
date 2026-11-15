@@ -16,7 +16,7 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly INPUT="${SCRIPT_DIR}/pii-diff-input.sh"
 readonly SCANNER="${SCRIPT_DIR}/check-pii.sh"
-readonly NAMES=$'Zyxcorp\nQvw Planted\nZyxc\xc3\xb6rp'
+readonly NAMES=$'Zyxcorp\nQvw Planted\nZyxc\xc3\xb6rp\nQvwHub'
 
 pass=0
 fail=0
@@ -93,6 +93,7 @@ s_underscore() { printf 'c\n' >zyxcorp_report.md; }
 s_camel() { printf 'c\n' >ZyxcorpReport.md; }
 s_acronym() { printf 'c\n' >ACMEZyxcorp.md; }
 s_multiword() { printf 'c\n' >qvw_planted_notes.md; }
+s_camel_name() { printf 'c\n' >QvwHub_notes.md; }
 s_non_ascii() { printf 'c\n' >$'zyxc\xc3\xb6rp.md'; }
 
 case_both 0 "clean change" s_clean
@@ -107,14 +108,24 @@ case_both 1 "name joined by '_' in a path" s_underscore
 case_both 1 "name as a camelCase part of a path" s_camel
 case_both 1 "name after an acronym in a path" s_acronym
 case_both 1 "multi-word name joined by '_'" s_multiword
+case_both 1 "camelCase name joined by '_'" s_camel_name
 case_both 1 "non-ASCII name in a path" s_non_ascii
 
-# Nothing staged: no output, so the hook does not need a name list.
+# Nothing staged: no output at all, so the hook does not need a name list.
 new_repo
-none="$(cd "$repo" && bash "$INPUT" --cached)"
-if [[ -z "$none" ]]; then pass=$((pass + 1)); else
-    fail=$((fail + 1)); printf 'FAIL: nothing staged prints nothing\n' >&2
+bytes="$(cd "$repo" && bash "$INPUT" --cached | wc -c | tr -d ' ')"
+if [[ "$bytes" == 0 ]]; then pass=$((pass + 1)); else
+    fail=$((fail + 1)); printf 'FAIL: nothing staged prints nothing (%s bytes)\n' "$bytes" >&2
 fi
+
+# --cached scans what is staged, not the working tree: an unstaged hit
+# must not block a clean commit.
+new_repo
+printf 'clean\n' >"$repo/docs.md"
+git -C "$repo" add docs.md
+printf 'hello\nzyxcorp\n' >"$repo/keep.txt"
+scan --cached
+expect 0 "unstaged change is not scanned"
 
 # A git failure must fail the script, never print an empty scan.
 new_repo
