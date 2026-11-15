@@ -5,8 +5,8 @@
 # pii-diff-input.sh into check-pii.sh with a planted (fictional) name list,
 # and checks the scan's exit code. Covers names in added, renamed and
 # directory paths, '+'-prefixed added lines, '_' and camelCase path forms,
-# non-ASCII paths, and git failures, which must fail the scan rather than
-# pass it empty.
+# non-ASCII paths, user config and .gitattributes that would hide added lines,
+# and git failures, which must fail the scan rather than pass it empty.
 # Every case runs with PII_REDACT=1 and checks that no name is printed.
 #
 # No external dependencies. Exit 0 if all pass, 1 otherwise.
@@ -94,6 +94,11 @@ s_camel() { printf 'c\n' >ZyxcorpReport.md; }
 s_acronym() { printf 'c\n' >ACMEZyxcorp.md; }
 s_multiword() { printf 'c\n' >qvw_planted_notes.md; }
 s_camel_name() { printf 'c\n' >QvwHub_notes.md; }
+s_attr_diff() { printf '*.md -diff\n' >.gitattributes && printf 'zyxcorp here\n' >notes.md; }
+s_attr_binary() { printf '*.txt binary\n' >.gitattributes && printf 'hello\nzyxcorp\n' >keep.txt; }
+s_color() { git config color.diff always && printf 'hello\nzyxcorp\n' >keep.txt; }
+s_copy() { git config diff.renames copies && cp old_clean.md zyxcorp.md && printf 'more\n' >>old_clean.md; }
+s_ext_diff() { git config diff.external false && printf 'hello\nzyxcorp\n' >keep.txt; }
 s_non_ascii() { printf 'c\n' >$'zyxc\xc3\xb6rp.md'; }
 
 case_both 0 "clean change" s_clean
@@ -104,12 +109,17 @@ case_both 1 "added line starting with '+'" s_plus_line
 case_both 1 "new file path names a customer" s_new_path
 case_both 1 "directory names a customer" s_dir_path
 case_both 1 "rename to a customer-named path" s_rename
+case_both 1 "copy to a customer-named path (diff.renames=copies)" s_copy
 case_both 1 "name joined by '_' in a path" s_underscore
 case_both 1 "name as a camelCase part of a path" s_camel
 case_both 1 "name after an acronym in a path" s_acronym
 case_both 1 "multi-word name joined by '_'" s_multiword
 case_both 1 "camelCase name joined by '_'" s_camel_name
 case_both 1 "non-ASCII name in a path" s_non_ascii
+case_both 1 ".gitattributes -diff cannot hide added lines" s_attr_diff
+case_both 1 ".gitattributes binary cannot hide added lines" s_attr_binary
+case_both 1 "color.diff=always cannot hide added lines" s_color
+case_both 1 "a failing diff.external cannot hide added lines" s_ext_diff
 
 # Nothing staged: no output at all, so the hook does not need a name list.
 new_repo
