@@ -18,6 +18,20 @@ env:
   PICK_EASY_MODE: "true"
 
 jobs:
+  # The release gate (scripts/release/release-gate.sh) and the structural
+  # invariants of release.yml it relies on: dispatch-only trigger, every job
+  # behind the gate, Apple secrets only inside the apple-signing environment,
+  # no other workflow reading them. Hermetic: no network, no secrets.
+  release-gate:
+    name: Release gate self-test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck
+        run: shellcheck -s bash scripts/release/*.sh
+      - name: Self-test
+        run: scripts/release/release-gate.test.sh
+
   fmt:
     name: Format
     runs-on: ubuntu-latest
