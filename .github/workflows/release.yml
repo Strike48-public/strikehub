@@ -1,11 +1,18 @@
 name: Release
 
+# Releases start ONLY from a manual dispatch by a person listed in
+# .github/release-approvers (see docs/RELEASING.md). There is deliberately no
+# push/tag, schedule, workflow_run, repository_dispatch or workflow_call
+# trigger: no automation may start a release that can use the Apple signing
+# key. The release job creates the v<version> tag itself.
+# scripts/release/release-gate.test.sh pins this.
 on:
-  push:
-    tags:
-      - 'v*'
   workflow_dispatch:
     inputs:
+      version:
+        description: 'Version to release, without the v (for example 0.1.23). The release creates tag v<version>.'
+        required: true
+        type: string
       dry_run:
         description: 'Dry run (build only, no publish)'
         required: true
@@ -13,6 +20,9 @@ on:
         type: boolean
       # TEMPORARY: macOS signing disabled by default during Apple developer account suspension.
       # TODO: Change default back to true once account is restored.
+      # A signed run pauses for an approval on the apple-signing environment
+      # before the macOS jobs can read the key; an unsigned run has no access
+      # to it.
       macos_signing:
         description: 'Enable macOS code signing & notarization (default: false due to account suspension)'
         required: true
@@ -20,12 +30,18 @@ on:
         type: boolean
 
 # Only run in the origin repo, never on forks
-run-name: "Release ${{ github.ref_name }} (org-only)"
+run-name: "Release v${{ inputs.version }} (org-only)"
 
 permissions:
   contents: write
   packages: write
   id-token: write
+
+# One release at a time; a second dispatch queues instead of cancelling a
+# release that may be waiting for its signing approval.
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -39,22 +55,132 @@ env:
   PICK_EASY_MODE: "true"
 
 # Versioning: Cargo.toml is bumped in the same PR that ships the change.
-# Each job below re-stamps Cargo.toml from the tag at build time, so
-# shipped artifacts always carry the tag's version regardless of what
-# main currently reads.
+# Each job below re-stamps Cargo.toml from the `version` input (validated by
+# release-gate) at build time, so shipped artifacts always carry the
+# release's version regardless of what main currently reads.
 jobs:
+  # Fail-closed checks before any build starts or any job can reach the Apple
+  # key (scripts/release/release-gate.sh):
+  #   1. the run is a workflow_dispatch and both github.actor and
+  #      github.triggering_actor are in .github/release-approvers as it is on
+  #      the default branch (a branch cannot widen the list for its own run);
+  #   2. a signed run is dispatched from the default branch;
+  #   3. the apple-signing environment exists with required reviewers (named
+  #      people on that list), no admin bypass, and a deployment policy that
+  #      allows only the default branch. GitHub would silently create a
+  #      missing environment, unprotected, the first time a job named it;
+  # Like the release-to-zot v2 gate (Strike48/iac-software-delivery PR 13),
+  # this job is read-only (contents: read, actions: read), holds no secret,
+  # and stops the run with a named error (E_NOT_DISPATCH, E_ACTOR_NOT_LISTED,
+  # E_SIGNING_REF, E_BAD_VERSION, E_ENV_MISSING, E_ENV_UNREADABLE,
+  # E_ENV_UNPROTECTED, ...). Because it fails before any job naming the
+  # environment is queued, merging this before the environment exists
+  # blocks releases (E_ENV_MISSING) instead of creating it unprotected.
+  release-gate:
+    name: Release gate
+    if: github.repository_owner == 'Strike48-public'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # GET /repos/{repo}/environments/apple-signing
+      actions: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Read the release approvers from the default branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: scripts/release/release-gate.sh fetch-approvers "$RUNNER_TEMP/release-approvers"
+
+      - name: Check who started the release
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          ACTOR: ${{ github.actor }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+        run: scripts/release/release-gate.sh actor "$RUNNER_TEMP/release-approvers"
+
+      - name: Check the ref a signed release runs from
+        env:
+          MACOS_SIGNING: ${{ inputs.macos_signing }}
+          REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: scripts/release/release-gate.sh signing-ref
+
+      - name: Validate the version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        # Assign first: a failing $(...) inside echo's argument would not fail
+        # the step.
+        run: |
+          version="$(scripts/release/release-gate.sh version)"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Check the apple-signing environment is protected
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: scripts/release/release-gate.sh environment-live "$RUNNER_TEMP/release-approvers"
+
+      # What the reviewer approves: shown on the run page next to the
+      # "Review deployments" button.
+      - name: Record what is being released
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          MACOS_SIGNING: ${{ inputs.macos_signing }}
+          REF: ${{ github.ref }}
+          ACTOR: ${{ github.actor }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+        run: scripts/release/release-gate.sh summary
+
+  # No Apple secret may be readable outside the apple-signing environment.
+  # This job has no environment, so a non-empty value here means a repository
+  # or organization secret of that name exists, and every workflow in the
+  # repository could read it (E_AMBIENT_SECRET). Kept out of release-gate so
+  # the gate itself holds no secret; values are only tested for emptiness.
+  apple-secret-scope:
+    name: Apple secret scope
+    needs: release-gate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Assert no Apple secret is readable outside apple-signing
+        env:
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: scripts/release/release-gate.sh ambient-secrets
+
+  # Waits for the macOS jobs so a signed run whose approval is rejected
+  # pushes no image.
   docker:
     name: Docker Image
     if: github.repository_owner == 'Strike48-public'
+    needs: [release-gate, apple-secret-scope, build, dmg]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Sync Cargo.toml to tag version
-        if: github.ref_type == 'tag'
+      - name: Sync Cargo.toml to the release version
         shell: bash
+        env:
+          TARGET: ${{ needs.release-gate.outputs.version }}
         run: |
-          TARGET="${GITHUB_REF_NAME#v}"
           CURRENT=$(grep -m1 '^version = ' Cargo.toml | sed 's/version = "\(.*\)"/\1/')
           if [ "$CURRENT" != "$TARGET" ]; then
             sed -i.bak "s/^version = \".*\"/version = \"$TARGET\"/" Cargo.toml
@@ -76,15 +202,17 @@ jobs:
         id: meta
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          # A dispatch has no tag ref, so the semver comes from the validated
+          # version input (same tags a v<version> tag push used to produce).
           tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{version}},value=v${{ needs.release-gate.outputs.version }}
+            type=semver,pattern={{major}}.{{minor}},value=v${{ needs.release-gate.outputs.version }}
             type=sha,prefix=
 
       - uses: docker/build-push-action@v6
         with:
           context: .
-          push: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
+          push: ${{ !inputs.dry_run }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
@@ -93,6 +221,12 @@ jobs:
   build:
     name: Build ${{ matrix.target }}
     if: github.repository_owner == 'Strike48-public'
+    needs: [release-gate, apple-secret-scope]
+    # The Apple key lives only in the apple-signing environment: a signed run
+    # pauses here until a required reviewer approves, and the environment
+    # accepts only the default branch. An unsigned run uses no environment and
+    # cannot read the key.
+    environment: ${{ inputs.macos_signing && 'apple-signing' || '' }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -110,11 +244,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Sync Cargo.toml to tag version
-        if: github.ref_type == 'tag'
+      - name: Sync Cargo.toml to the release version
         shell: bash
+        env:
+          TARGET: ${{ needs.release-gate.outputs.version }}
         run: |
-          TARGET="${GITHUB_REF_NAME#v}"
           CURRENT=$(grep -m1 '^version = ' Cargo.toml | sed 's/version = "\(.*\)"/\1/')
           if [ "$CURRENT" != "$TARGET" ]; then
             sed -i.bak "s/^version = \".*\"/version = \"$TARGET\"/" Cargo.toml
@@ -204,6 +338,18 @@ jobs:
           git -C /tmp/kubestudio checkout ${{ env.KUBESTUDIO_REF }}
           cargo build --release --manifest-path /tmp/kubestudio/Cargo.toml --bin ks-connector --features connector --target ${{ matrix.target }}
           cp /tmp/kubestudio/target/${{ matrix.target }}/release/ks-connector dist/
+
+      # A re-run of this job alone skips release-gate, so check whoever
+      # started this attempt before the key is read.
+      - name: Re-check who started the release
+        if: inputs.macos_signing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          EVENT_NAME: ${{ github.event_name }}
+          ACTOR: ${{ github.actor }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+        run: scripts/release/release-gate.sh actor-live
 
       - name: Import Apple certificate
         if: inputs.macos_signing
@@ -307,6 +453,7 @@ jobs:
   installers:
     name: Build ${{ matrix.name }}
     if: github.repository_owner == 'Strike48-public'
+    needs: [release-gate, apple-secret-scope]
     runs-on: ${{ matrix.os }}
     env:
       # Static MSVC CRT for the arm64 Windows target ONLY (target-scoped: the
@@ -368,11 +515,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Sync Cargo.toml to tag version
-        if: github.ref_type == 'tag'
+      - name: Sync Cargo.toml to the release version
         shell: bash
+        env:
+          TARGET: ${{ needs.release-gate.outputs.version }}
         run: |
-          TARGET="${GITHUB_REF_NAME#v}"
           CURRENT=$(grep -m1 '^version = ' Cargo.toml | sed 's/version = "\(.*\)"/\1/')
           if [ "$CURRENT" != "$TARGET" ]; then
             sed -i.bak "s/^version = \".*\"/version = \"$TARGET\"/" Cargo.toml
@@ -565,12 +712,9 @@ jobs:
         if: matrix.installer == 'appimage'
         run: |
           chmod +x scripts/build-appimage.sh
-          TAG_VERSION="${{ github.ref_name }}"
-          VERSION="${TAG_VERSION#v}"
-          # ref_name may be a branch on workflow_dispatch (e.g. feat/easy-mode);
-          # a '/' in the version breaks the output filename (mksquashfs can't
-          # create a path with a missing dir). Sanitize to a flat token.
-          VERSION="${VERSION//\//-}"
+          # Validated semver from release-gate (no '/', so the output filename
+          # is a flat token).
+          VERSION="${{ needs.release-gate.outputs.version }}"
           ./scripts/build-appimage.sh "$VERSION" "${{ matrix.arch }}"
 
       - name: Verify AppImage bundles GTK/WebKit runtime
@@ -672,7 +816,7 @@ jobs:
         shell: pwsh
         run: |
           # WiX Product/@Version must be numeric x.x.x.x, so it can't be a branch
-          # name (workflow_dispatch sets ref_name to e.g. feat/easy-mode). Always
+          # name (a dispatch's ref_name is a branch, such as main). Always
           # build the MSI with the numeric Cargo.toml version; the artifact is
           # renamed to the static name below regardless, so the branch label isn't
           # needed in the filename.
@@ -737,6 +881,12 @@ jobs:
   dmg:
     name: Build DMG (${{ matrix.arch }})
     if: github.repository_owner == 'Strike48-public'
+    needs: [release-gate, apple-secret-scope]
+    # The Apple key lives only in the apple-signing environment: a signed run
+    # pauses here until a required reviewer approves, and the environment
+    # accepts only the default branch. An unsigned run uses no environment and
+    # cannot read the key.
+    environment: ${{ inputs.macos_signing && 'apple-signing' || '' }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -759,11 +909,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Sync Cargo.toml to tag version
-        if: github.ref_type == 'tag'
+      - name: Sync Cargo.toml to the release version
         shell: bash
+        env:
+          TARGET: ${{ needs.release-gate.outputs.version }}
         run: |
-          TARGET="${GITHUB_REF_NAME#v}"
           CURRENT=$(grep -m1 '^version = ' Cargo.toml | sed 's/version = "\(.*\)"/\1/')
           if [ "$CURRENT" != "$TARGET" ]; then
             sed -i.bak "s/^version = \".*\"/version = \"$TARGET\"/" Cargo.toml
@@ -849,6 +999,18 @@ jobs:
           cargo build --release --manifest-path /tmp/kubestudio/Cargo.toml --bin ks-connector --features connector --target ${{ matrix.target }}
           cp /tmp/kubestudio/target/${{ matrix.target }}/release/ks-connector dist/
 
+      # A re-run of this job alone skips release-gate, so check whoever
+      # started this attempt before the key is read.
+      - name: Re-check who started the release
+        if: inputs.macos_signing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          EVENT_NAME: ${{ github.event_name }}
+          ACTOR: ${{ github.actor }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+        run: scripts/release/release-gate.sh actor-live
+
       - name: Import Apple certificate
         if: inputs.macos_signing
         env:
@@ -873,11 +1035,9 @@ jobs:
         env:
           APPLE_TEAM_ID: ${{ inputs.macos_signing && secrets.APPLE_TEAM_ID || '' }}
         run: |
-          TAG_VERSION="${{ github.ref_name }}"
-          VERSION="${TAG_VERSION#v}"
-          # ref_name may be a branch on workflow_dispatch (e.g. feat/easy-mode);
-          # a '/' breaks the .dmg filename and the Info.plist version fields.
-          VERSION="${VERSION//\//-}"
+          # Validated semver from release-gate (no '/', which would break the
+          # .dmg filename and the Info.plist version fields).
+          VERSION="${{ needs.release-gate.outputs.version }}"
           ./scripts/build-dmg.sh "$VERSION" "${{ matrix.arch }}"
 
       - name: Notarize DMG
@@ -961,7 +1121,7 @@ jobs:
   release:
     name: Release
     if: github.repository_owner == 'Strike48-public'
-    needs: [build, docker, installers, dmg]
+    needs: [release-gate, apple-secret-scope, build, docker, installers, dmg]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -980,22 +1140,30 @@ jobs:
 
       - name: Resolve image tag
         id: imagetag
+        env:
+          VERSION: ${{ needs.release-gate.outputs.version }}
         run: |
           # The docker job tags the ghcr image via docker/metadata-action
-          # type=semver,pattern={{version}}, i.e. the tag's semver with the
-          # leading v stripped (tag v0.1.22 -> image tags 0.1.22, 0.1, and
-          # the bare sha). Derive it the same way here so the documented
-          # pull/install commands match what the docker job actually pushed.
-          echo "tag=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          # type=semver,pattern={{version}}, i.e. the release's semver without
+          # the v (v0.1.22 -> image tags 0.1.22, 0.1, and the bare sha). Use
+          # the same value here so the documented pull/install commands match
+          # what the docker job actually pushed.
+          echo "tag=${VERSION}" >> "$GITHUB_OUTPUT"
 
       - name: Create Release
-        if: github.event_name != 'workflow_dispatch' || !inputs.dry_run
+        if: ${{ !inputs.dry_run }}
         uses: softprops/action-gh-release@v2
         with:
+          # The release creates the tag, on the commit that was built. Unset,
+          # GitHub would tag the default branch's head at publish time, which
+          # may have moved during the builds.
+          tag_name: v${{ needs.release-gate.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          name: v${{ needs.release-gate.outputs.version }}
           files: release/*
           generate_release_notes: true
           body: |
-            ## StrikeHub ${{ github.ref_name }}
+            ## StrikeHub v${{ needs.release-gate.outputs.version }}
 
             ### Downloads
 

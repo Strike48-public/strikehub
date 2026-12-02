@@ -1,0 +1,12 @@
+# Code owners for strikehub.
+#
+# Release gate for the Apple signing key (docs/RELEASING.md). The owners are
+# the people in .github/release-approvers, so a change to who can release, to
+# the release workflow, to the gate scripts or to this file is routed to them.
+# Keep this list equal to that file. This is advisory unless the repository
+# ruleset requires code-owner review.
+/.github/release-approvers        @josh-devo @edbonddevo
+/.github/workflows/release.yml    @josh-devo @edbonddevo
+/scripts/release/                 @josh-devo @edbonddevo
+/scripts/build-dmg.sh             @josh-devo @edbonddevo
+/.github/CODEOWNERS               @josh-devo @edbonddevo
