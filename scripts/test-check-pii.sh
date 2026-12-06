@@ -120,6 +120,15 @@ if grep -qx 'a=b.txt:1: \[PII match redacted\]' <<< "$eq_out"; then
 else
     fail=$((fail + 1)); printf 'FAIL: hit in a file named a=b.txt lost its location line\n' >&2
 fi
+# A backslash in a file name is printed as it is, not read as an escape.
+printf 'tenant_acmefake\n' > "${eq_dir}/back\\slash.txt"
+bs_out="$(cd "$eq_dir" && env -u PII_NAMES_FILE PII_NAMES="acmefake" PII_REDACT=1 \
+    "$SCANNER" 'back\slash.txt' 2>&1 || true)"
+if grep -qxF 'back\slash.txt:1: [PII match redacted]' <<< "$bs_out"; then
+    pass=$((pass + 1))
+else
+    fail=$((fail + 1)); printf 'FAIL: backslash in a file name was not printed as written\n' >&2
+fi
 
 # A hit found only after splitting reports the line it is on, shows the line as
 # written when not redacted, and never shows it when redacted.

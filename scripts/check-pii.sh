@@ -141,7 +141,10 @@ match_stream() {
     # so a relative path is anchored with './'.
     local awk_src="$src"
     [[ "$awk_src" == /* ]] || awk_src="./${awk_src}"
-    awk -v label="$label" -v redact="$REDACT" '
+    # The label goes in through the environment: 'awk -v' would process escape
+    # sequences in it and drop a backslash from a file name.
+    PII_LABEL="$label" awk -v redact="$REDACT" '
+        BEGIN { label = ENVIRON["PII_LABEL"] }
         NR == FNR { if ($1 != "") hit[$1] = 1; next }
         !(FNR in hit) { next }
         redact == "1" { printf "%s:%d: [PII match redacted]\n", label, FNR; next }
