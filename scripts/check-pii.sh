@@ -137,12 +137,16 @@ match_stream() {
     # redact mode print only the line number so the name never reaches a public
     # CI log; otherwise show the line as written, not a normalized copy.
     # One awk pass over the hit list and then the input, whatever the hit count.
+    # awk reads an operand like 'a=b.txt' as a variable assignment, not a file,
+    # so a relative path is anchored with './'.
+    local awk_src="$src"
+    [[ "$awk_src" == /* ]] || awk_src="./${awk_src}"
     awk -v label="$label" -v redact="$REDACT" '
         NR == FNR { if ($1 != "") hit[$1] = 1; next }
         !(FNR in hit) { next }
         redact == "1" { printf "%s:%d: [PII match redacted]\n", label, FNR; next }
         { printf "%s:%d:%s\n", label, FNR, $0 }
-    ' - "$src" <<< "$hits" >&2 || prepare_failed "$label"
+    ' - "$awk_src" <<< "$hits" >&2 || prepare_failed "$label"
     return 1
 }
 

@@ -23,7 +23,8 @@ fail=0
 EMPTY_LIST="$(mktemp)"
 joined_file=""
 shim_dir=""
-trap 'rm -f "$EMPTY_LIST" "$joined_file"; [[ -n "$shim_dir" ]] && rm -rf "$shim_dir"' EXIT
+eq_dir=""
+trap 'rm -f "$EMPTY_LIST" "$joined_file"; [[ -z "$eq_dir" ]] || rm -rf "$eq_dir"; [[ -z "$shim_dir" ]] || rm -rf "$shim_dir"' EXIT
 
 # expect_exit <want> <desc> <names> <input> [PII_REDACT]
 # Runs the scanner on <input> via stdin with PII_NAMES=<names>; asserts exit code.
@@ -106,6 +107,18 @@ file_rc=0
 env -u PII_NAMES_FILE PII_NAMES="acmefake" "$SCANNER" "$joined_file" >/dev/null 2>&1 || file_rc=$?
 if [[ "$file_rc" == 1 ]]; then pass=$((pass + 1)); else
     fail=$((fail + 1)); printf 'FAIL: joined name in a file -> exit 1 (got %s)\n' "$file_rc" >&2
+fi
+
+# A relative file name holding '=' still gets its location line: awk would
+# otherwise read such an operand as a variable assignment and print nothing.
+eq_dir="$(mktemp -d)"
+printf 'tenant_acmefake\n' > "${eq_dir}/a=b.txt"
+eq_out="$(cd "$eq_dir" && env -u PII_NAMES_FILE PII_NAMES="acmefake" PII_REDACT=1 \
+    "$SCANNER" 'a=b.txt' 2>&1 || true)"
+if grep -qx 'a=b.txt:1: \[PII match redacted\]' <<< "$eq_out"; then
+    pass=$((pass + 1))
+else
+    fail=$((fail + 1)); printf 'FAIL: hit in a file named a=b.txt lost its location line\n' >&2
 fi
 
 # A hit found only after splitting reports the line it is on, shows the line as
