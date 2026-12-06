@@ -65,6 +65,19 @@ load_names() {
     [[ ${#NAMES[@]} -gt 0 ]]
 }
 
+# Filters used to rewrite both the scanned text and the name list, one output
+# line per input line. They run in the C locale so bytes that are not valid in
+# the current locale cannot make tr or sed fail; neither '_' nor an ASCII letter
+# occurs inside a multi-byte UTF-8 character.
+underscores_to_spaces() {
+    LC_ALL=C tr '_' ' '
+}
+
+# 'NameReport' -> 'Name Report', 'HTTPName' -> 'HTTP Name'.
+split_camel_case() {
+    LC_ALL=C sed -E 's/([a-z])([A-Z])/\1 \2/g; s/([A-Z])([A-Z][a-z])/\1 \2/g'
+}
+
 # Match the banned names against the stream on this function's stdin.
 #
 # Matching is FIXED-STRING (grep -F), not regex: a customer name may contain
@@ -73,37 +86,71 @@ load_names() {
 # that error were mistaken for "no match", the scanner would silently pass every
 # name. Fixed strings are immune to that, and grep errors (exit >= 2) FAIL LOUD.
 #
+# Whole-word (grep -w) alone misses a name joined to other text: '_' is a word
+# character, so 'tenant_acmefake' has no boundary around the name, and neither
+# does 'AcmefakeReport'. Identifiers are where a name most often lands, so the
+# input is not matched as written. Two rewritten copies are matched instead:
+#   spaced  - '_' as a space. Catches 'tenant_acmefake', and 'x_acmeFake_y'
+#             against the name 'acmefake' (splitting it would hide the name).
+#   split   - spaced, with camelCase also split ('NameReport' -> 'Name Report').
+# The name list gets the same two rewrites (see main), so a name that itself
+# contains '_' or camelCase is found both alone and joined to other text
+# ('acme_fake', 'x_acme_fake_y', 'MyAcmeFakeReport'). A whole-word match in the
+# input as written is always a match in the spaced copy too, so nothing the
+# plain scan caught is lost. The copies keep the line numbering of the input,
+# and a hit in either is reported against the original line.
+#
 # Reads the named file, or this function's stdin when no file is given.
-# Returns 0 if a name was found, 1 if clean; exits 2 on a grep error.
+# Returns 1 if a name was found, 0 if clean; exits 2 if grep or a rewrite fails.
 match_stream() {
-    local label="$1" file="${2:-}"
-    local out rc=0
-    # -F fixed strings, -i case-insensitive, -w whole-word, -n line numbers.
-    if [[ -n "$file" ]]; then
-        out="$(grep -Fiwn -f "$NAMES_FILE" -- "$file" 2>/dev/null)" || rc=$?
-    else
-        out="$(grep -Fiwn -f "$NAMES_FILE" 2>/dev/null)" || rc=$?
+    local label="$1" src="${2:-}"
+    local spaced="${WORK_DIR}/spaced" split="${WORK_DIR}/split"
+    # The caller runs this function under '||', which turns 'set -e' off in
+    # here, so each step is checked by hand: a copy that failed to write would
+    # otherwise be scanned empty and read as clean.
+    if [[ -z "$src" ]]; then
+        src="${WORK_DIR}/input"
+        cat > "$src" || prepare_failed "$label"
     fi
-    case "$rc" in
-        0) : ;;          # match(es) found - fall through to report
-        1) return 0 ;;   # no match = clean
-        *)
-            echo "ERROR: PII scanner grep failed (exit $rc) while scanning ${label}." >&2
-            exit 2 ;;
-    esac
+    underscores_to_spaces < "$src" > "$spaced" || prepare_failed "$label"
+    split_camel_case < "$spaced" > "$split" || prepare_failed "$label"
 
-    # A name was found. Emit locations on stderr (diagnostic). In redact mode
-    # print only the line number so the name never reaches a public CI log.
-    local m lineno
-    while IFS= read -r m; do
-        lineno="${m%%:*}"
-        if [[ "$REDACT" == "1" ]]; then
-            printf '%s:%s: [PII match redacted]\n' "$label" "$lineno" >&2
-        else
-            printf '%s:%s\n' "$label" "$m" >&2
-        fi
-    done <<< "$out"
+    local variant out rc hits=""
+    for variant in "$spaced" "$split"; do
+        rc=0
+        # -F fixed strings, -i case-insensitive, -w whole-word, -n line numbers,
+        # -a so a NUL byte cannot replace the numbered lines with a one-line
+        # "Binary file matches" notice.
+        out="$(grep -Fiwna -f "$NAMES_FILE" -- "$variant" 2>/dev/null)" || rc=$?
+        case "$rc" in
+            0) hits+="$(cut -d: -f1 <<< "$out")"$'\n' ;;
+            1) : ;; # no match in this copy
+            *)
+                echo "ERROR: PII scanner grep failed (exit $rc) while scanning ${label}." >&2
+                exit 2
+                ;;
+        esac
+    done
+    [[ -z "$hits" ]] && return 0
+
+    # A name was found. Emit locations on stderr (diagnostic), once per line. In
+    # redact mode print only the line number so the name never reaches a public
+    # CI log; otherwise show the line as written, not a normalized copy.
+    # One awk pass over the hit list and then the input, whatever the hit count.
+    awk -v label="$label" -v redact="$REDACT" '
+        NR == FNR { if ($1 != "") hit[$1] = 1; next }
+        !(FNR in hit) { next }
+        redact == "1" { printf "%s:%d: [PII match redacted]\n", label, FNR; next }
+        { printf "%s:%d:%s\n", label, FNR, $0 }
+    ' - "$src" <<< "$hits" >&2 || prepare_failed "$label"
     return 1
+}
+
+# A step that prepares or reports a scan failed. FAIL LOUD: never let it read as
+# "clean" (exit 0) or as "PII found" (exit 1).
+prepare_failed() {
+    echo "ERROR: PII scanner could not process ${1}." >&2
+    exit 2
 }
 
 main() {
@@ -115,9 +162,23 @@ main() {
     fi
 
     # Materialize the names as a fixed-string pattern file for grep -F -f.
-    NAMES_FILE="$(mktemp)"
-    trap 'rm -f "$NAMES_FILE"' EXIT
-    printf '%s\n' "${NAMES[@]}" > "$NAMES_FILE"
+    # WORK_DIR also holds the copies match_stream scans.
+    WORK_DIR="$(mktemp -d)"
+    trap 'rm -rf "$WORK_DIR"' EXIT
+    NAMES_FILE="${WORK_DIR}/names"
+    # Each name with '_' as a space, and with camelCase also split, to line up
+    # with the two copies match_stream scans. The spaces a leading or trailing
+    # '_' turns into are trimmed, and a name that was nothing but '_' is
+    # dropped: a blank pattern would match every line.
+    {
+        printf '%s\n' "${NAMES[@]}" | underscores_to_spaces
+        printf '%s\n' "${NAMES[@]}" | underscores_to_spaces | split_camel_case
+    } | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//; /^$/d' > "$NAMES_FILE" \
+        || prepare_failed "the name list"
+    if [[ ! -s "$NAMES_FILE" ]]; then
+        echo "ERROR: the PII name list has no usable name." >&2
+        exit 2
+    fi
 
     local found=0
 
