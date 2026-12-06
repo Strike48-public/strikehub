@@ -169,10 +169,12 @@ main() {
     # Each name with '_' as a space, and with camelCase also split, to line up
     # with the two copies match_stream scans. The spaces a leading or trailing
     # '_' turns into are trimmed, and a name that was nothing but '_' is
-    # dropped: a blank pattern would match every line.
+    # dropped: a blank pattern would match every line. The '&&' matters: without
+    # it only the second rewrite's status counts, and a failed first one would
+    # leave half a list that still scans and can read as clean.
     {
-        printf '%s\n' "${NAMES[@]}" | underscores_to_spaces
-        printf '%s\n' "${NAMES[@]}" | underscores_to_spaces | split_camel_case
+        printf '%s\n' "${NAMES[@]}" | underscores_to_spaces \
+            && printf '%s\n' "${NAMES[@]}" | underscores_to_spaces | split_camel_case
     } | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//; /^$/d' > "$NAMES_FILE" \
         || prepare_failed "the name list"
     if [[ ! -s "$NAMES_FILE" ]]; then

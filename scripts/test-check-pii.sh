@@ -134,30 +134,34 @@ if [[ "$dup_count" == 1 ]]; then pass=$((pass + 1)); else
 fi
 
 # --- a failed rewrite must fail loud (exit 2), never read as clean or as PII ---
-# A 'tr' on PATH that works for its first <ok> calls and then fails. The
-# scanner calls tr twice to build the name list and once per scanned input.
+# A 'tr' on PATH that works for its first <ok> calls and then fails, and can
+# also fail on one given call alone. The scanner calls tr twice to build the
+# name list and once per scanned input.
 shim_dir="$(mktemp -d)"
 real_tr="$(command -v tr)"
 cat > "${shim_dir}/tr" << EOF
 #!/usr/bin/env bash
 n=\$(( \$(cat "${shim_dir}/calls" 2> /dev/null || echo 0) + 1 ))
 echo "\$n" > "${shim_dir}/calls"
-if (( n > \${TR_OK_CALLS} )); then exit 1; fi
+if (( n > \${TR_OK_CALLS} || n == \${TR_FAIL_CALL:-0} )); then exit 1; fi
 exec "${real_tr}" "\$@"
 EOF
 chmod +x "${shim_dir}/tr"
-# expect_tr_failure <ok-calls> <desc>
+# expect_tr_failure <ok-calls> <desc> [fail-call]
 expect_tr_failure() {
-    local ok="$1" desc="$2" rc=0
+    local ok="$1" desc="$2" fail_call="${3:-0}" rc=0
     rm -f "${shim_dir}/calls"
     printf 'tenant_acmefake\n' | env -u PII_NAMES_FILE PII_NAMES="acmefake" \
-        TR_OK_CALLS="$ok" PATH="${shim_dir}:${PATH}" "$SCANNER" > /dev/null 2>&1 || rc=$?
+        TR_OK_CALLS="$ok" TR_FAIL_CALL="$fail_call" PATH="${shim_dir}:${PATH}" \
+        "$SCANNER" > /dev/null 2>&1 || rc=$?
     if [[ "$rc" == 2 ]]; then pass=$((pass + 1)); else
         fail=$((fail + 1)); printf 'FAIL: %s (want exit 2, got %s)\n' "$desc" "$rc" >&2
     fi
 }
 expect_tr_failure 0 "name list rewrite fails -> exit 2"
 expect_tr_failure 2 "input rewrite fails -> exit 2"
+# Only the first of the two name-list rewrites fails: half a list is not a list.
+expect_tr_failure 99 "first name list rewrite alone fails -> exit 2" 1
 # The shim itself must not be what turns the run red.
 shim_rc=0
 rm -f "${shim_dir}/calls"
