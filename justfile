@@ -10,11 +10,11 @@ setup:
     git config core.hooksPath .githooks
     @echo "✓ git hooks installed (.githooks/pre-commit)"
 
-# Pull the shared PII name list into .pii-names.local (decrypts it from dev-secrets)
+# Pull the shared PII name list into ~/.config/strike48/pii-names (decrypts it from dev-secrets)
 pii-pull *args:
     scripts/get-pii-names.sh {{args}}
 
-# Sync .pii-names.local to the PII_NAMES CI secret (--repo for repo-only scope)
+# Sync the shared PII name list to the PII_NAMES CI secret (--repo for repo-only scope)
 pii-sync *args:
     scripts/set-pii-names.sh {{args}}
 

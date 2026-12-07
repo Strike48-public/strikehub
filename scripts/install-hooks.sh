@@ -9,12 +9,16 @@ git config core.hooksPath "$HOOKS_DIR"
 chmod +x "$HOOKS_DIR"/* "$REPO_ROOT/scripts/check-pii.sh"
 echo "Git hooks installed successfully."
 
-# Seed the local (gitignored) PII name list from the example if it's missing,
-# so the PII hooks have a list to scan against. The scanner fails loud without
-# one; edit .pii-names.local to add the real customer/tenant names.
-if [[ ! -f "$REPO_ROOT/.pii-names.local" && -f "$REPO_ROOT/.pii-names.local.example" ]]; then
-    cp "$REPO_ROOT/.pii-names.local.example" "$REPO_ROOT/.pii-names.local"
-    echo "Created .pii-names.local from the example - edit it to add the real names."
+# Report where the PII hooks will get their name list. Do NOT seed a
+# placeholder .pii-names.local: it would override the shared list that
+# `just pii-pull` writes (scripts/check-pii.sh reads $PII_NAMES, $PII_NAMES_FILE,
+# .pii-names.local, then the shared list). Without any list the hooks block.
+SHARED_PII_LIST="${XDG_CONFIG_HOME:-${HOME:-}/.config}/strike48/pii-names"
+if [[ -f "$REPO_ROOT/.pii-names.local" ]]; then
+    echo "NOTE: .pii-names.local overrides the shared PII list; delete it to use $SHARED_PII_LIST."
+elif [[ ! -f "$SHARED_PII_LIST" ]]; then
+    echo "No PII name list yet: run 'just pii-pull' (needs access to Strike48/dev-secrets)."
+    echo "Until then the PII hooks block every commit."
 fi
 
 # Check for required tools

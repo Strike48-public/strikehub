@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # set-pii-names.sh - Push the local PII name list to the PII_NAMES CI secret.
 #
-# The authoritative list lives in the gitignored .pii-names.local (one name per
-# line; '#' comments and blank lines are ignored). CI reads the same names from
-# the PII_NAMES secret. GitHub secrets are write-only, so you cannot append to
-# one - re-run this after editing .pii-names.local to add or remove a name.
+# Reads the shared list that `just pii-pull` writes to
+# ${XDG_CONFIG_HOME:-~/.config}/strike48/pii-names (one name per line; '#'
+# comments and blank lines are ignored). The authoritative list is the sops
+# file in Strike48/dev-secrets. CI reads the same names from the PII_NAMES
+# secret. GitHub secrets are write-only, so you cannot append to one - after
+# the list changes in dev-secrets, run `just pii-pull` and then this again.
 #
 # Usage:
 #   scripts/set-pii-names.sh            # org secret (all repos) - default
@@ -15,22 +17,19 @@
 
 set -euo pipefail
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-readonly REPO_ROOT
-
 # Edit these two constants if the org or repo ever changes.
 readonly ORG="Strike48-public"
 readonly REPO="Strike48-public/strikehub"
 
 SCOPE="org"
-LIST_FILE="${REPO_ROOT}/.pii-names.local"
+LIST_FILE="${XDG_CONFIG_HOME:-${HOME:-}/.config}/strike48/pii-names"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --repo) SCOPE="repo"; shift ;;
         --org)  SCOPE="org"; shift ;;
         --file) LIST_FILE="${2:?--file needs a path}"; shift 2 ;;
-        -h|--help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "Unknown argument: $1" >&2; exit 2 ;;
     esac
 done
@@ -39,7 +38,7 @@ command -v gh >/dev/null 2>&1 || { echo "ERROR: gh CLI not found." >&2; exit 2; 
 
 if [[ ! -f "$LIST_FILE" ]]; then
     echo "ERROR: name list not found: $LIST_FILE" >&2
-    echo "Seed it from .pii-names.local.example, then re-run." >&2
+    echo "Run 'just pii-pull' to fetch it (or pass --file), then re-run." >&2
     exit 2
 fi
 
