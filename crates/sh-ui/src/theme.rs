@@ -1418,6 +1418,109 @@ pub fn app_css() -> &'static str {
             color: var(--ink-100);
         }
 
+        /* Issue #62: connector-failure notices, stacked top-right over every
+           screen. */
+        .notice-stack {
+            position: fixed;
+            top: 12px;
+            right: 12px;
+            z-index: 1000;
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+            width: 380px;
+            max-width: calc(100vw - 96px);
+            pointer-events: none;
+        }
+
+        .notice {
+            pointer-events: auto;
+            background: var(--chrome-card);
+            border: 1px solid var(--chrome-card-border);
+            border-left: 3px solid var(--status-in-progress);
+            border-radius: var(--radius-sm);
+            box-shadow: var(--glass-sh);
+            padding: 10px 12px;
+            color: var(--ink-200);
+            font-size: 12px;
+            line-height: 1.45;
+        }
+
+        .notice-error {
+            border-left-color: var(--status-critical);
+            background: linear-gradient(var(--err-bg), var(--err-bg)), var(--chrome-card);
+        }
+
+        .notice-warning {
+            background: linear-gradient(var(--warn-bg), var(--warn-bg)), var(--chrome-card);
+        }
+
+        .notice-head {
+            display: flex;
+            align-items: flex-start;
+            justify-content: space-between;
+            gap: 8px;
+        }
+
+        .notice-title {
+            font-weight: 600;
+            color: var(--ink-100);
+            font-size: 13px;
+        }
+
+        .notice-error .notice-title { color: var(--status-critical); }
+        .notice-warning .notice-title { color: var(--status-in-progress); }
+
+        .notice-dismiss {
+            background: transparent;
+            border: none;
+            color: var(--ink-400);
+            cursor: pointer;
+            font-size: 16px;
+            line-height: 1;
+            padding: 0 2px;
+        }
+
+        .notice-dismiss:hover { color: var(--ink-100); }
+
+        .notice-body { margin: 4px 0 0; }
+
+        .notice-detail-label {
+            margin-top: 8px;
+            color: var(--ink-400);
+            font-size: 11px;
+        }
+
+        .notice-detail {
+            margin: 4px 0 0;
+            padding: 6px 8px;
+            max-height: 140px;
+            overflow: auto;
+            background: var(--chrome-input-bg);
+            border-radius: var(--radius-xs);
+            font-family: var(--font-mono);
+            font-size: 11px;
+            white-space: pre-wrap;
+            word-break: break-all;
+            color: var(--ink-300, var(--ink-200));
+        }
+
+        .notice-action {
+            margin-top: 8px;
+            padding: 4px 10px;
+            border: 1px solid var(--ink-500, var(--ink-400));
+            border-radius: var(--radius-xs);
+            background: transparent;
+            color: var(--ink-200, var(--ink-100));
+            font-size: 12px;
+            cursor: pointer;
+        }
+
+        .notice-action:hover {
+            background: var(--ink-600, var(--ink-500));
+            color: var(--ink-100);
+        }
+
         .rail-action.signed-in.active {
             background: var(--ink-700);
             color: var(--ink-100);

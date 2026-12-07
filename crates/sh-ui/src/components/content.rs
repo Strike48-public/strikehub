@@ -149,7 +149,7 @@ pub fn ContentArea(
                                     // has already been restarted, it sits in the
                                     // rotated .prev.log).
                                     p { class: "content-offline-detail",
-                                        "It {notice}. If an activity was running, it was interrupted — the connector's output is saved in its per-connector log (Account → Open logs folder)."
+                                        "It {notice}. If an activity was running, it was interrupted — the connector's output is saved in its per-connector log."
                                     }
                                 }
                                 if let Some(fail) = &active_start_failure {
@@ -159,6 +159,13 @@ pub fn ContentArea(
                                 }
                                 if !has_notice && !has_failure {
                                     p { "The connector will appear here once it's online." }
+                                }
+                                if (has_notice || has_failure) && cfg!(feature = "desktop") {
+                                    button {
+                                        class: "notice-action",
+                                        onclick: move |_| crate::notices::open_log_dir(),
+                                        "Open logs folder"
+                                    }
                                 }
                             }
                         }

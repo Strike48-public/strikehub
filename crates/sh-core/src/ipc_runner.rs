@@ -19,6 +19,8 @@ pub struct IpcConnectorRunner {
     child: std::sync::Mutex<tokio::process::Child>,
     ipc_addr: IpcAddr,
     output: ConnectorOutput,
+    /// Set once the exit has been handed to the UI ([`Self::take_exit_report`]).
+    exit_surfaced: std::sync::atomic::AtomicBool,
 }
 
 /// `RUST_BACKTRACE=1` for the connector unless the caller passes its own
@@ -190,6 +192,7 @@ impl IpcConnectorRunner {
             child: std::sync::Mutex::new(child),
             ipc_addr,
             output,
+            exit_surfaced: std::sync::atomic::AtomicBool::new(false),
         };
 
         // Wait for the IPC endpoint to become ready (up to 15 s)
@@ -306,6 +309,20 @@ impl IpcConnectorRunner {
             .wait_drained(std::time::Duration::from_secs(1))
             .await;
         self.exit_report()
+    }
+
+    /// [`Self::exit_report_drained`], but only the first time it is called
+    /// after the child exited — the health loop polls every tick and must
+    /// surface one exit exactly once (one log entry, one UI notice).
+    pub async fn take_exit_report(&self) -> Option<ExitReport> {
+        if !self.has_exited()
+            || self
+                .exit_surfaced
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return None;
+        }
+        self.exit_report_drained().await
     }
 
     /// Kill the child process and clean up the IPC endpoint.
