@@ -1,8 +1,9 @@
 use crate::components::sidebar::ConnectorItem;
 use crate::components::{
-    AccountView, ContentArea, CustomConnector, LoginOverlay, PickTosOverlay, PreflightOverlay,
-    SetupConnector, Sidebar,
+    AccountView, ContentArea, CustomConnector, LoginOverlay, NoticeStack, PickTosOverlay,
+    PreflightOverlay, SetupConnector, Sidebar,
 };
+use crate::notices::{self, UiNotice};
 use crate::theme;
 #[cfg(feature = "desktop")]
 use dioxus::desktop::use_window;
@@ -89,7 +90,14 @@ fn status_will_change(connectors: &[ConnectorConfig], id: &str, next: ConnectorS
 ///
 /// The notice text is built by `notice` (the caller passes
 /// [`offline_timestamp`]) so tests can substitute a counting clock.
-fn apply_health_tick(conn: &mut ConnectorConfig, healthy: bool, notice: impl FnOnce() -> String) {
+///
+/// Returns `true` on the Online -> Offline transition, so the caller can
+/// raise the matching in-app notice exactly once.
+fn apply_health_tick(
+    conn: &mut ConnectorConfig,
+    healthy: bool,
+    notice: impl FnOnce() -> String,
+) -> bool {
     let was_online = conn.status == ConnectorStatus::Online;
     conn.status = if healthy {
         ConnectorStatus::Online
@@ -102,11 +110,24 @@ fn apply_health_tick(conn: &mut ConnectorConfig, healthy: bool, notice: impl FnO
             conn.id
         );
         conn.offline_notice = Some(format!("went offline at {} UTC", notice()));
-    } else if healthy {
-        // Back online: a stale "went offline" notice no longer
-        // describes this connector.
-        conn.offline_notice = None;
+        true
+    } else {
+        if healthy {
+            // Back online: a stale "went offline" notice no longer
+            // describes this connector.
+            conn.offline_notice = None;
+        }
+        false
     }
+}
+
+/// Record an observed connector exit on its config (issue #62): Offline,
+/// with the exit status and time as the offline-screen notice. Replaces a
+/// plain "went offline" notice from an earlier tick — the exit is the
+/// more specific account of the same death.
+fn apply_exit(conn: &mut ConnectorConfig, report: &sh_core::ExitReport, at_utc: &str) {
+    conn.status = ConnectorStatus::Offline;
+    conn.offline_notice = Some(format!("{} at {at_utc} UTC", report.kind.describe()));
 }
 
 /// The start-failure mark for a failed spawn (issue #62, decided where the
@@ -729,6 +750,8 @@ pub fn App() -> Element {
 
     // Runners keyed by connector id
     let mut runners: Signal<HashMap<String, IpcConnectorRunner>> = use_signal(HashMap::new);
+    // Connector-failure notices shown over the UI (issue #62).
+    let mut ui_notices: Signal<Vec<UiNotice>> = use_signal(Vec::new);
 
     // Mutex to prevent race conditions when starting connectors
     let starting_lock: Signal<Arc<tokio::sync::Mutex<HashSet<String>>>> =
@@ -1083,6 +1106,11 @@ pub fn App() -> Element {
                                     );
                                 }
                             }
+                            // Surface failed downloads in the UI too, not
+                            // only in the log (issue #62).
+                            if let Some(n) = notices::fetch_failure_notice(id, result) {
+                                notices::upsert_notice(&mut ui_notices.write(), n);
+                            }
                         }
                         results
                     })
@@ -1392,6 +1420,15 @@ pub fn App() -> Element {
                             conn.id
                         );
                         mark_auth_failure_warned(&conn.id);
+                        // Once per failure episode, like the warning.
+                        notices::upsert_notice(
+                            &mut ui_notices.write(),
+                            notices::start_failure_notice(
+                                &conn.id,
+                                &conn.display_name,
+                                &start_failure_message(&StartFailure::NoCredentials),
+                            ),
+                        );
                     }
                     // Re-entries within the episode are deliberately silent:
                     // the effect-level "effect fired" info line already gives
@@ -1486,6 +1523,23 @@ pub fn App() -> Element {
                                 Some(spawn_failure_mark(fetch_outcome, e.to_string()));
                         }
                         connectors.set(updated);
+                        // Show the failure in the UI, not only on this
+                        // connector's offline screen (issue #62).
+                        if let Some(failure) = connectors
+                            .peek()
+                            .iter()
+                            .find(|c| c.id == conn.id)
+                            .and_then(|c| c.start_failure.as_ref())
+                        {
+                            notices::upsert_notice(
+                                &mut ui_notices.write(),
+                                notices::start_failure_notice(
+                                    &conn.id,
+                                    &conn.display_name,
+                                    &start_failure_message(failure),
+                                ),
+                            );
+                        }
                         // Keep the connector in the starting set so subsequent
                         // re-fires of this effect do not re-attempt the spawn
                         // (which would create new OTTs on every retry).
@@ -1552,6 +1606,21 @@ pub fn App() -> Element {
                 let mut evict_ids: Vec<String> = Vec::new();
 
                 for conn in updated.iter_mut() {
+                    // Did the managed process exit on its own (crash, panic,
+                    // kill)? Read once per runner: the first tick after the
+                    // death gets the report (status + last output lines),
+                    // later ticks get None (issue #62).
+                    let exited = runners.read().get(&conn.id).is_some_and(|r| r.has_exited());
+                    let exit_report = if exited {
+                        let runners_guard = runners.read();
+                        match runners_guard.get(&conn.id) {
+                            Some(r) => r.take_exit_report().await,
+                            None => None,
+                        }
+                    } else {
+                        None
+                    };
+
                     // Health check over Unix socket — try managed runner first,
                     // fall back to direct socket check for custom connectors.
                     let healthy = {
@@ -1569,7 +1638,31 @@ pub fn App() -> Element {
                     // `current`) — exactly the "was online" signal
                     // apply_health_tick uses for the Online -> Offline
                     // transition.
-                    apply_health_tick(conn, healthy, offline_timestamp);
+                    let went_offline = apply_health_tick(conn, healthy, offline_timestamp);
+
+                    // Raise it in the UI and the log (issue #62). Not while
+                    // signed out: sign-out stops every connector on purpose.
+                    let signed_in = *is_signed_in.peek();
+                    if let Some(report) = &exit_report {
+                        tracing::error!("[health-check] {}", report.log_message(&conn.id));
+                        let at = offline_timestamp();
+                        apply_exit(conn, report, &at);
+                        if signed_in {
+                            notices::upsert_notice(
+                                &mut ui_notices.write(),
+                                notices::exit_notice(&conn.id, &conn.display_name, report, &at),
+                            );
+                        }
+                    } else if went_offline && signed_in {
+                        notices::upsert_notice(
+                            &mut ui_notices.write(),
+                            notices::went_offline_notice(
+                                &conn.id,
+                                &conn.display_name,
+                                &offline_timestamp(),
+                            ),
+                        );
+                    }
 
                     // ── Eviction check for managed runners ──────────────
                     // Skip custom IPC connectors — they are externally managed.
@@ -2365,6 +2458,7 @@ pub fn App() -> Element {
         sh_core::sentry_init::clear_user_context();
 
         is_signed_in.set(false);
+        ui_notices.set(Vec::new());
         signing_in.set(false);
         matrix_app_address.set(None);
         ws_client_signal.set(None);
@@ -2733,6 +2827,10 @@ pub fn App() -> Element {
         }
 
         div { class: "app-shell",
+            NoticeStack {
+                notices: ui_notices.read().clone(),
+                on_dismiss: move |key: String| notices::dismiss_notice(&mut ui_notices.write(), &key),
+            }
             div {
                 class: "app-container",
                 if show_preflight.is_none() {
@@ -3280,7 +3378,10 @@ mod tests {
             format!("T{}", stamps.get())
         };
 
-        apply_health_tick(&mut c, false, &mut clock);
+        assert!(
+            apply_health_tick(&mut c, false, &mut clock),
+            "the transition is reported so the UI notice is raised"
+        );
         assert_eq!(c.status, ConnectorStatus::Offline);
         let first = c
             .offline_notice
@@ -3290,7 +3391,10 @@ mod tests {
 
         // Steady offline ticks: same dead process — no re-stamping.
         for _ in 0..3 {
-            apply_health_tick(&mut c, false, &mut clock);
+            assert!(
+                !apply_health_tick(&mut c, false, &mut clock),
+                "steady offline ticks must not raise another UI notice"
+            );
         }
         assert_eq!(
             stamps.get(),
@@ -3300,19 +3404,40 @@ mod tests {
         assert_eq!(c.offline_notice.as_deref(), Some(first.as_str()));
 
         // Recovery clears the notice; the next failure episode fires again.
-        apply_health_tick(&mut c, true, &mut clock);
+        assert!(!apply_health_tick(&mut c, true, &mut clock));
         assert_eq!(c.status, ConnectorStatus::Online);
         assert!(
             c.offline_notice.is_none(),
             "back online clears the stale notice"
         );
-        apply_health_tick(&mut c, false, &mut clock);
+        assert!(apply_health_tick(&mut c, false, &mut clock));
         assert_eq!(
             stamps.get(),
             2,
             "a new failure episode fires the notice again"
         );
         assert_eq!(c.offline_notice.as_deref(), Some("went offline at T2 UTC"));
+    }
+
+    #[test]
+    fn an_observed_exit_replaces_the_offline_notice_with_the_status() {
+        // Crash during startup (never Online) and crash while Online both
+        // end Offline with the exit status as the offline-screen notice.
+        let report = sh_core::ExitReport {
+            kind: sh_core::ExitKind::Panic,
+            tail: vec!["thread 'main' panicked".into()],
+            log_path: None,
+        };
+        for start in [ConnectorStatus::Checking, ConnectorStatus::Online] {
+            let mut c = test_connector("pick", start);
+            apply_health_tick(&mut c, false, || "T1".into());
+            apply_exit(&mut c, &report, "12:00:03");
+            assert_eq!(c.status, ConnectorStatus::Offline);
+            assert_eq!(
+                c.offline_notice.as_deref(),
+                Some("exited with code 101 (Rust panic) at 12:00:03 UTC")
+            );
+        }
     }
 
     #[test]

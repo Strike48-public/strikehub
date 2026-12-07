@@ -157,6 +157,10 @@ async fn start_captures_output_backtrace_env_and_the_startup_exit() {
 
     // The exit is classified and carries the output tail.
     let report = runner.exit_report().expect("the child has exited");
+    // The health loop's once-only take: the first call surfaces the exit,
+    // later ticks get nothing (one log entry + one UI notice per death).
+    assert_eq!(runner.take_exit_report().await, Some(report.clone()));
+    assert_eq!(runner.take_exit_report().await, None);
     assert_eq!(report.kind, sh_core::ExitKind::Panic);
     assert!(
         report

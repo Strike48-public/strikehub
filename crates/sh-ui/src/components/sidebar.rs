@@ -176,6 +176,8 @@ pub fn Sidebar(
 
             // Bottom actions
             div { class: "rail-footer",
+                // One click to strikehub.log + connector logs (issue #62).
+                super::OpenLogsRailButton {}
                 if has_matrix_url && is_signed_in {
                     div {
                         class: if show_account { "rail-action signed-in active" } else { "rail-action signed-in" },

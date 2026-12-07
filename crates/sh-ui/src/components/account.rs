@@ -90,11 +90,7 @@ pub fn AccountView(
                         button {
                             class: "account-sign-out-btn account-open-logs-btn",
                             title: "{dir.display()}",
-                            onclick: move |_| {
-                                if let Err(e) = open::that(&dir) {
-                                    tracing::warn!("could not open logs folder {}: {e}", dir.display());
-                                }
-                            },
+                            onclick: move |_| crate::notices::open_log_dir(),
                             "Open logs folder"
                         }
                     }
