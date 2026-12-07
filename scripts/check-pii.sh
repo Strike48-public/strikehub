@@ -10,6 +10,7 @@
 #   0 - No PII found
 #   1 - PII found (one or more customer names detected)
 #   2 - Usage or configuration error (no name list available)
+#   3 - Scanner error (grep failed), so nothing was scanned
 #
 # The banned-name list is loaded at runtime from OUTSIDE this repository so the
 # customer names themselves never live in a public artifact. Sources, in order:
@@ -17,7 +18,10 @@
 #   1. $PII_NAMES       - newline- or comma-separated names (used by CI, fed
 #                         from a repository secret/variable).
 #   2. $PII_NAMES_FILE  - path to a file with one name per line.
-#   3. .pii-names.local - a gitignored file at the repo root (local dev default).
+#   3. .pii-names.local - a gitignored file at the repo root (kept for
+#                         compatibility; it overrides the shared list below).
+#   4. ${XDG_CONFIG_HOME:-~/.config}/strike48/pii-names - the shared list that
+#                         `just pii-pull` writes; read by every Strike48 repo.
 #
 # Lines beginning with '#' and blank lines in the file/variable are ignored.
 # If no source yields at least one name, the scanner FAILS LOUD (exit 2) rather
@@ -32,6 +36,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 readonly REPO_ROOT
 readonly LOCAL_NAMES_FILE="${REPO_ROOT}/.pii-names.local"
+readonly SHARED_NAMES_FILE="${XDG_CONFIG_HOME:-${HOME:-}/.config}/strike48/pii-names"
 readonly REDACT="${PII_REDACT:-0}"
 
 # Populate PII_NAMES from the first available source. Returns non-zero if none
@@ -45,6 +50,13 @@ load_names() {
         raw="$(cat "${PII_NAMES_FILE}")"
     elif [[ -f "${LOCAL_NAMES_FILE}" ]]; then
         raw="$(cat "${LOCAL_NAMES_FILE}")"
+        if [[ -f "${SHARED_NAMES_FILE}" ]]; then
+            # An old per-repo copy (often the placeholder example) would
+            # otherwise silently shadow the real shared list.
+            echo "note: ${LOCAL_NAMES_FILE} overrides the shared list ${SHARED_NAMES_FILE}; delete it to use the shared list." >&2
+        fi
+    elif [[ -f "${SHARED_NAMES_FILE}" ]]; then
+        raw="$(cat "${SHARED_NAMES_FILE}")"
     else
         return 1
     fi
@@ -74,7 +86,7 @@ load_names() {
 # name. Fixed strings are immune to that, and grep errors (exit >= 2) FAIL LOUD.
 #
 # Reads the named file, or this function's stdin when no file is given.
-# Returns 0 if a name was found, 1 if clean; exits 2 on a grep error.
+# Returns 0 if a name was found, 1 if clean; exits 3 on a grep error.
 match_stream() {
     local label="$1" file="${2:-}"
     local out rc=0
@@ -89,7 +101,7 @@ match_stream() {
         1) return 0 ;;   # no match = clean
         *)
             echo "ERROR: PII scanner grep failed (exit $rc) while scanning ${label}." >&2
-            exit 2 ;;
+            exit 3 ;;
     esac
 
     # A name was found. Emit locations on stderr (diagnostic). In redact mode
@@ -109,7 +121,8 @@ match_stream() {
 main() {
     if ! load_names; then
         echo "ERROR: no PII name list available." >&2
-        echo "Provide names via \$PII_NAMES (CI secret), \$PII_NAMES_FILE, or ${LOCAL_NAMES_FILE}." >&2
+        echo "Run \`just pii-pull\` (needs access to Strike48/dev-secrets) to write ${SHARED_NAMES_FILE}," >&2
+        echo "or provide names via \$PII_NAMES (CI secret), \$PII_NAMES_FILE, or ${LOCAL_NAMES_FILE}." >&2
         echo "See scripts/check-pii.sh header for the format." >&2
         exit 2
     fi
