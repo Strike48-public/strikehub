@@ -1,13 +1,39 @@
 use std::path::{Path, PathBuf};
 
 use crate::HubError;
+use crate::connector_exit::{ExitKind, ExitReport};
+use crate::connector_output::ConnectorOutput;
 use crate::ipc::IpcAddr;
+
+/// Output lines included in an exit report (see
+/// [`crate::connector_exit::report_tail`]): the last 20, or — after a Rust
+/// panic — from the panic message on, up to 60.
+pub const EXIT_REPORT_TAIL_LINES: usize = 20;
+pub const EXIT_REPORT_PANIC_LINES: usize = 60;
 
 /// A connector running as a child process, communicating over IPC.
 pub struct IpcConnectorRunner {
     id: String,
-    child: tokio::process::Child,
+    /// Behind a mutex so [`Self::exit_report`] can poll for an exit through
+    /// a shared reference (the UI holds runners in a read-mostly map).
+    child: std::sync::Mutex<tokio::process::Child>,
     ipc_addr: IpcAddr,
+    output: ConnectorOutput,
+}
+
+/// `RUST_BACKTRACE=1` for the connector unless the caller passes its own
+/// value or StrikeHub itself runs with one set (which the child inherits),
+/// so a connector panic is logged with a backtrace (issue #57).
+pub fn backtrace_env(
+    explicit: &[(String, String)],
+    inherited: Option<&std::ffi::OsStr>,
+) -> Option<(&'static str, &'static str)> {
+    let explicit_set = explicit.iter().any(|(k, _)| k == "RUST_BACKTRACE");
+    if explicit_set || inherited.is_some() {
+        None
+    } else {
+        Some(("RUST_BACKTRACE", "1"))
+    }
 }
 
 impl IpcConnectorRunner {
@@ -45,6 +71,10 @@ impl IpcConnectorRunner {
         for (k, v) in env_vars {
             cmd.env(k, v);
         }
+        if let Some((k, v)) = backtrace_env(env_vars, std::env::var_os("RUST_BACKTRACE").as_deref())
+        {
+            cmd.env(k, v);
+        }
 
         // Ensure tokio kills the child process if the Child handle is
         // dropped without an explicit wait/kill. This is the DIRECT-CHILD
@@ -54,45 +84,38 @@ impl IpcConnectorRunner {
         // which also reaches grandchildren and survives signal deaths.
         cmd.kill_on_drop(true);
 
-        // Route the child's stdout+stderr to a per-connector log file next to
-        // StrikeHub's own logs so the connector's tracing (e.g. the shell/PTY
-        // spawn path, an interrupted download, a panic) is captured for
-        // debugging and survives the connector dying. On Windows the desktop
-        // app is a GUI-subsystem binary with no console, so inheriting stdio
-        // would allocate a visible console window per connector; if the log
-        // file can't be opened there, output goes to null. On Unix a failed
-        // file capture falls back to inheriting the parent's stdio (the
-        // previous behavior) rather than nulling the output. CREATE_NO_WINDOW
-        // still suppresses the console on Windows.
+        // Pipe the child's stdout+stderr into StrikeHub on every platform
+        // (issues #57/#62): each line is forwarded to strikehub.log (tracing
+        // target `connector`), a size-capped connector-<id>.log next to it,
+        // and an in-memory tail for exit reports — see
+        // `crate::connector_output`. Windows used to null the output (no
+        // console to inherit) and Linux/macOS used to hand the child the file
+        // directly; piping keeps CREATE_NO_WINDOW's no-console guarantee
+        // (pipes never allocate a console) and lets StrikeHub cap and
+        // annotate the file. ONE pipe for both streams, so stdout and stderr
+        // lines stay in the order the connector wrote them.
+        cmd.stdin(std::process::Stdio::null());
+        let output_pipe = match std::io::pipe().and_then(|(r, w)| Ok((r, w.try_clone()?, w))) {
+            Ok((reader, out_w, err_w)) => {
+                cmd.stdout(out_w);
+                cmd.stderr(err_w);
+                Some(reader)
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "could not create the output pipe for connector '{id}': {e} — its output is discarded"
+                );
+                cmd.stdout(std::process::Stdio::null());
+                cmd.stderr(std::process::Stdio::null());
+                None
+            }
+        };
         #[cfg(windows)]
-        {
-            match connector_log_file(id) {
-                Some((path, out, err)) => {
-                    tracing::info!("connector '{}' stdout/stderr → {}", id, path.display());
-                    cmd.stdout(out);
-                    cmd.stderr(err);
-                }
-                None => {
-                    cmd.stdout(std::process::Stdio::null());
-                    cmd.stderr(std::process::Stdio::null());
-                }
-            }
-            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-        }
-        #[cfg(not(windows))]
-        match connector_log_file(id) {
-            Some((path, out, err)) => {
-                tracing::info!("connector '{}' stdout/stderr → {}", id, path.display());
-                cmd.stdout(out);
-                cmd.stderr(err);
-            }
-            None => {
-                // File capture failed (e.g. unwritable data dir) — keep the
-                // previous behavior (inherited terminal) instead of nulling
-                // the output.
-                cmd.stdout(std::process::Stdio::inherit());
-                cmd.stderr(std::process::Stdio::inherit());
-            }
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+
+        let output = ConnectorOutput::open_in(crate::config::log_dir().as_deref(), id);
+        if let Some(path) = output.log_path() {
+            tracing::info!("connector '{}' stdout/stderr → {}", id, path.display());
         }
 
         // On Unix, arrange for the child to receive SIGHUP when the parent
@@ -129,8 +152,30 @@ impl IpcConnectorRunner {
         let child = crate::process::spawn_tracked(&mut cmd).map_err(|e| {
             span.record("outcome", "spawn_failed");
             span.record("startup_ms", start.elapsed().as_millis() as u64);
+            output.note(&format!(
+                "connector could not be launched from {}: {e}",
+                resolved.display()
+            ));
             HubError::Runner(format!("failed to spawn {}: {}", binary.display(), e))
         })?;
+        // Start marker first: the readers are not running yet, so nothing
+        // the child already wrote (still in the pipe) can precede it.
+        output.note_started(&format!(
+            "at {} (pid {}, {})",
+            crate::connector_output::now_utc(),
+            child
+                .id()
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "?".into()),
+            resolved.display()
+        ));
+        // The Command still holds the pipe's write ends; drop it so the
+        // reader sees EOF when the child (and anything it handed the pipe
+        // to) exits.
+        drop(cmd);
+        if let Some(reader) = output_pipe {
+            output.spawn_reader(reader);
+        }
 
         tracing::info!(
             "spawned connector '{}' (pid={:?}, bin={}) → {}",
@@ -142,8 +187,9 @@ impl IpcConnectorRunner {
 
         let runner = Self {
             id: id.to_string(),
-            child,
+            child: std::sync::Mutex::new(child),
             ipc_addr,
+            output,
         };
 
         // Wait for the IPC endpoint to become ready (up to 15 s)
@@ -157,6 +203,13 @@ impl IpcConnectorRunner {
                 became_ready = true;
                 break;
             }
+            // A connector that died during startup will never become ready:
+            // stop waiting and log how it ended with its last output, instead
+            // of sitting out the whole deadline.
+            if let Some(report) = runner.exit_report_drained().await {
+                tracing::error!("{} (during startup)", report.log_message(id));
+                break;
+            }
             if tokio::time::Instant::now() >= deadline {
                 tracing::warn!("connector '{}' did not become ready in time", id);
                 break;
@@ -168,6 +221,8 @@ impl IpcConnectorRunner {
             "outcome",
             if became_ready {
                 "ready"
+            } else if runner.has_exited() {
+                "exited"
             } else {
                 "ready_timeout"
             },
@@ -207,9 +262,59 @@ impl IpcConnectorRunner {
         Some((name, icon))
     }
 
+    /// The connector's output capture (tail, log file path).
+    pub fn output(&self) -> &ConnectorOutput {
+        &self.output
+    }
+
+    /// Non-blocking: the child's exit status if it has exited.
+    pub fn try_exit_status(&self) -> Option<std::process::ExitStatus> {
+        let mut child = self.child.lock().unwrap_or_else(|p| p.into_inner());
+        child.try_wait().ok().flatten()
+    }
+
+    /// True once the child process has exited.
+    pub fn has_exited(&self) -> bool {
+        self.try_exit_status().is_some()
+    }
+
+    /// If the child has exited: how, plus its last output lines. The exit is
+    /// also recorded once in the per-connector log file. Non-blocking — the
+    /// tail may miss lines still in the pipe; see
+    /// [`Self::exit_report_drained`].
+    pub fn exit_report(&self) -> Option<ExitReport> {
+        let status = self.try_exit_status()?;
+        let kind = ExitKind::from_status(&status);
+        self.output.note_ended(&kind.describe());
+        Some(ExitReport {
+            kind,
+            tail: crate::connector_exit::report_tail(
+                &self.output.tail(crate::connector_output::TAIL_KEEP_LINES),
+                EXIT_REPORT_TAIL_LINES,
+                EXIT_REPORT_PANIC_LINES,
+            ),
+            log_path: self.output.log_path().map(Path::to_path_buf),
+        })
+    }
+
+    /// [`Self::exit_report`], after giving the output readers up to a second
+    /// to drain the pipes, so the tail includes the final lines (a panic
+    /// message is usually the very last thing written).
+    pub async fn exit_report_drained(&self) -> Option<ExitReport> {
+        self.try_exit_status()?;
+        self.output
+            .wait_drained(std::time::Duration::from_secs(1))
+            .await;
+        self.exit_report()
+    }
+
     /// Kill the child process and clean up the IPC endpoint.
     pub async fn stop(&mut self) -> Result<(), HubError> {
-        let _ = self.child.kill().await;
+        let child = self.child.get_mut().unwrap_or_else(|p| p.into_inner());
+        if child.try_wait().ok().flatten().is_none() {
+            self.output.note_ended("stopped by StrikeHub");
+        }
+        let _ = child.kill().await;
         self.ipc_addr.cleanup();
         tracing::info!("stopped connector '{}'", self.id);
         Ok(())
@@ -218,120 +323,21 @@ impl IpcConnectorRunner {
 
 impl Drop for IpcConnectorRunner {
     fn drop(&mut self) {
-        let _ = self.child.start_kill();
+        let child = self.child.get_mut().unwrap_or_else(|p| p.into_inner());
+        if child.try_wait().ok().flatten().is_none() {
+            self.output.note_ended("stopped by StrikeHub");
+        }
+        let _ = child.start_kill();
         // Synchronously reap the child to prevent zombie processes.
         // Drop cannot be async, so spin briefly with try_wait.
         for _ in 0..20 {
-            match self.child.try_wait() {
+            match child.try_wait() {
                 Ok(Some(_)) => break,
                 _ => std::thread::sleep(std::time::Duration::from_millis(5)),
             }
         }
         self.ipc_addr.cleanup();
     }
-}
-
-/// Build the per-connector stdout/stderr log destination.
-///
-/// Returns the log path plus two independent `Stdio` handles (one for stdout,
-/// one for stderr) both pointing at the same file, or `None` if the directory
-/// or file can't be created (the caller then falls back to `Stdio::null()` on
-/// Windows — where there is no console to inherit — or `Stdio::inherit()` on
-/// Unix, where the inherited terminal remains a sensible last resort).
-///
-/// The file lives alongside StrikeHub's own logs
-/// (`%LOCALAPPDATA%\StrikeHub\logs\connector-<id>.log` on Windows,
-/// `~/.local/share/StrikeHub/logs/connector-<id>.log` on Linux,
-/// `~/Library/Application Support/StrikeHub/logs/connector-<id>.log` on
-/// macOS) and is rotated to `connector-<id>.prev.log` on each spawn, so a
-/// respawn never truncates away the previous run's output — the crash
-/// evidence — while keeping exactly one log per connector for the current
-/// and the previous run.
-fn connector_log_file(id: &str) -> Option<(PathBuf, std::process::Stdio, std::process::Stdio)> {
-    let log_dir = crate::config::log_dir()?;
-    connector_log_file_in(&log_dir, id)
-}
-
-/// Id-sanitization + open semantics, split from [`connector_log_file`] with an
-/// explicit directory so they are unit-testable (mirrors the `resolve_binary_in`
-/// pattern). Ids are normally simple slugs, but be defensive: characters that
-/// could escape the directory or produce an invalid filename are replaced.
-///
-/// Failures (directory creation, open, handle duplication) return `None` —
-/// the caller falls back to the platform default (inherited terminal on
-/// unix, a null stream on windows) — but each failure is logged with its
-/// error, so a silently-losing connector log is a visible `warn!` in
-/// StrikeHub's own log.
-pub(crate) fn connector_log_file_in(
-    log_dir: &Path,
-    id: &str,
-) -> Option<(PathBuf, std::process::Stdio, std::process::Stdio)> {
-    if let Err(e) = std::fs::create_dir_all(log_dir) {
-        tracing::warn!(
-            "could not create connector log dir {}: {e} — connector output will not be captured in the per-connector log file",
-            log_dir.display()
-        );
-        return None;
-    }
-
-    let safe_id: String = id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let path = log_dir.join(format!("connector-{safe_id}.log"));
-
-    // Rotate, never truncate: move the previous run's log to
-    // `connector-<id>.prev.log` before opening the fresh file, so a respawn
-    // (crash, host close, health-loop eviction ~9s after a death) cannot wipe
-    // the crash evidence this file exists to preserve (issue #62). If the
-    // rename fails, the open below appends instead — the previous run's
-    // output is never overwritten either way.
-    let prev = log_dir.join(format!("connector-{safe_id}.prev.log"));
-    if path.exists()
-        && let Err(e) = std::fs::rename(&path, &prev)
-    {
-        tracing::warn!(
-            "could not rotate previous connector log {} → {} ({e}); appending to the existing file",
-            path.display(),
-            prev.display()
-        );
-    }
-    let file = match std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    {
-        Ok(f) => f,
-        Err(e) => {
-            tracing::warn!(
-                "could not open connector log file {}: {e} — connector output will not be captured in the per-connector log file",
-                path.display()
-            );
-            return None;
-        }
-    };
-    // stdout and stderr need separate owned handles to the same file.
-    let err = match file.try_clone() {
-        Ok(f) => f,
-        Err(e) => {
-            tracing::warn!(
-                "could not duplicate the connector log file handle {}: {e} — connector output will not be captured in the per-connector log file",
-                path.display()
-            );
-            return None;
-        }
-    };
-    Some((
-        path,
-        std::process::Stdio::from(file),
-        std::process::Stdio::from(err),
-    ))
 }
 
 // ── Binary resolution ──────────────────────────────────────────────────
@@ -703,156 +709,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// Per-connector log file: the id is sanitized and the file is created in
-    /// the log dir (issue #62). A respawn rotates the previous run to
-    /// `connector-<id>.prev.log` instead of truncating it — the previous
-    /// run's output must survive the next spawn.
     #[test]
-    fn connector_log_file_sanitizes_id_and_rotates() {
-        let dir = unique_tmp("connector-log");
-        let path = dir.join("connector-pick.log");
-        std::fs::write(&path, b"stale content from a previous run").unwrap();
-
-        let (p, out, err) = connector_log_file_in(&dir, "pick").expect("log file handle");
-        assert_eq!(p, path);
-        // Drop both handles so the file closes before we inspect it.
-        drop(out);
-        drop(err);
-        assert!(
-            std::fs::read(&path).unwrap().is_empty(),
-            "a fresh spawn must start an empty log"
-        );
-        assert_eq!(
-            std::fs::read_to_string(dir.join("connector-pick.prev.log")).unwrap(),
-            "stale content from a previous run",
-            "the previous run's output must be rotated, not truncated"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Spawn a child wired to the captured stdio handles, print one line to
-    /// stdout and one to stderr, and exit with `code` (a non-zero code stands
-    /// in for a connector crash, e.g. a panic mid-download). Both streams go
-    /// to the same file via the two handles — so the stderr line landing in
-    /// the file pins the stderr routing, not just stdout. Blocks until reaped.
-    fn run_captured_child(
-        out: std::process::Stdio,
-        err: std::process::Stdio,
-        stdout_line: &str,
-        stderr_line: &str,
-        code: i32,
-    ) {
-        #[cfg(unix)]
-        let (prog, args) = {
-            let script = format!(
-                "printf '%s\\n' '{stdout_line}'; printf '%s\\n' '{stderr_line}' >&2; exit {code}"
-            );
-            ("/bin/sh".to_string(), vec!["-c".to_string(), script])
-        };
-        #[cfg(not(unix))]
-        let (prog, args) = (
-            "cmd".to_string(),
-            vec![
-                "/c".to_string(),
-                format!("echo {stdout_line} & echo {stderr_line} 1>&2 & exit /b {code}"),
-            ],
-        );
-        std::process::Command::new(&prog)
-            .args(&args)
-            .stdout(out)
-            .stderr(err)
-            .spawn()
-            .expect("spawn child")
-            .wait()
-            .expect("wait for child");
-    }
-
-    /// The child's output must land in the per-connector log file at the
-    /// expected path — the file-handle half of issue #62: the path
-    /// construction is right and the returned stdio handles really point at
-    /// that file (both streams — the stderr line pins the second handle).
-    /// This does NOT pin the `start()` routing itself — that the spawn in
-    /// `start()` actually uses these handles — which the integration test in
-    /// `tests/connector_log_route.rs` drives through the real path.
-    #[test]
-    fn connector_log_file_captures_child_output_at_expected_path() {
-        let dir = unique_tmp("connector-log-route");
-        let (path, out, err) = connector_log_file_in(&dir, "pick").expect("log file handle");
-        assert_eq!(path, dir.join("connector-pick.log"));
-
-        run_captured_child(out, err, "downloading 42%", "fatal: exploded", 0);
-
-        let body = std::fs::read_to_string(&path).unwrap();
-        assert!(
-            body.contains("downloading 42%"),
-            "child stdout must land in the per-connector log file, got: {body:?}"
-        );
-        assert!(
-            body.contains("fatal: exploded"),
-            "child stderr must land in the same per-connector log file, got: {body:?}"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Write, crash, respawn: the previous (crashed) run's lines must still be
-    /// readable via the rotated `connector-<id>.prev.log` after the next
-    /// spawn, and the new run's output must go to the fresh file (issue #62:
-    /// closing/crashing mid-activity leaves a record; the respawn must not
-    /// wipe it).
-    #[test]
-    fn connector_log_rotation_keeps_crash_evidence_across_respawn() {
-        let dir = unique_tmp("connector-log-rotate");
-
-        // Run 1: the child writes progress, then crashes (non-zero exit).
-        let (path1, out, err) = connector_log_file_in(&dir, "pick").expect("run 1 handle");
-        run_captured_child(out, err, "downloading 42%", "fatal: exploded", 3);
-
-        // Respawn: run 2 opens a fresh log for the same connector.
-        let (path2, out, err) = connector_log_file_in(&dir, "pick").expect("run 2 handle");
-        assert_eq!(path1, path2);
-        run_captured_child(out, err, "run two progress", "run two warning", 0);
-
-        // The crash evidence from run 1 survived the respawn, in the rotated
-        // file — not truncated away.
-        let prev = dir.join("connector-pick.prev.log");
-        let prev_body = std::fs::read_to_string(&prev)
-            .expect("rotated previous-run log must exist after respawn");
-        assert!(
-            prev_body.contains("downloading 42%"),
-            "respawn must not wipe the crashed run's output, got: {prev_body:?}"
-        );
-
-        // Run 2's output went to the fresh log, not mixed into the old one.
-        let cur = std::fs::read_to_string(&path2).unwrap();
-        assert!(cur.contains("run two progress"), "got: {cur:?}");
-        assert!(!cur.contains("downloading 42%"), "got: {cur:?}");
-
-        // A third spawn rotates run 2 into prev (only the last two runs kept).
-        let (_path3, out, err) = connector_log_file_in(&dir, "pick").expect("run 3 handle");
-        drop(out);
-        drop(err);
-        let prev_body = std::fs::read_to_string(&prev).unwrap();
-        assert!(prev_body.contains("run two progress"), "got: {prev_body:?}");
-        assert!(!prev_body.contains("downloading 42%"), "got: {prev_body:?}");
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A hostile or odd connector id must never escape the log directory
-    /// (path traversal) — every unsafe character becomes an underscore.
-    #[test]
-    fn connector_log_file_never_escapes_the_log_dir() {
-        let dir = unique_tmp("connector-log-escape");
-        let (p, out, err) = connector_log_file_in(&dir, "../../evil").expect("log file handle");
-        drop(out);
-        drop(err);
-        // The exact sanitized name: all six non-alphanumeric characters in
-        // "../../evil" become underscores — a weaker assert (e.g. only
-        // `starts_with`) would miss a name that stays in the dir but is wrong.
-        assert_eq!(p, dir.join("connector-______evil.log"));
-
-        let _ = std::fs::remove_dir_all(&dir);
+    fn backtrace_defaults_on_unless_already_chosen() {
+        // Neither passed nor inherited: the connector gets RUST_BACKTRACE=1.
+        assert_eq!(backtrace_env(&[], None), Some(("RUST_BACKTRACE", "1")));
+        // StrikeHub itself runs with a value: the child inherits it as-is.
+        assert_eq!(backtrace_env(&[], Some(std::ffi::OsStr::new("full"))), None);
+        // The caller chose one explicitly.
+        let explicit = vec![("RUST_BACKTRACE".to_string(), "0".to_string())];
+        assert_eq!(backtrace_env(&explicit, None), None);
+        let other = vec![("INSTANCE_ID".to_string(), "x".to_string())];
+        assert_eq!(backtrace_env(&other, None), Some(("RUST_BACKTRACE", "1")));
     }
 }
