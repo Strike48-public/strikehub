@@ -41,6 +41,13 @@ impl IpcConnectorRunner {
         let resolved = resolve_binary(binary);
 
         let mut cmd = tokio::process::Command::new(&resolved);
+        // A Finder or .desktop launch leaves StrikeHub with a minimal PATH.
+        // Without this the connector cannot find docker or kubectl, even
+        // though the preflight check does.
+        #[cfg(not(windows))]
+        if let Some(path) = crate::preflight::tool_search_path() {
+            cmd.env("PATH", path);
+        }
         cmd.env("STRIKEHUB_SOCKET", ipc_addr.to_env_string());
         for (k, v) in env_vars {
             cmd.env(k, v);

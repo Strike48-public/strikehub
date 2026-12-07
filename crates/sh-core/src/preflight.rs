@@ -91,48 +91,25 @@ fn refresh_path() {
     }
 }
 
+/// The PATH to look up command-line tools with, or `None` when the current one
+/// already covers everything.
+///
+/// When launched as a GUI app (e.g. .app bundle from Finder, or a Linux
+/// .desktop launcher), the process inherits a minimal PATH from launchd /
+/// systemd, typically just /usr/bin:/bin:/usr/sbin:/sbin. Tools installed via
+/// Homebrew, Docker Desktop, snap, or package managers won't be found.
+///
+/// Connectors are spawned with this PATH too, so a tool a check finds is one
+/// the connector can run. The current entries keep their order; missing ones
+/// are appended.
 #[cfg(not(target_os = "windows"))]
-fn refresh_path() {
-    // When launched as a GUI app (e.g. .app bundle from Finder, or a Linux
-    // .desktop launcher), the process inherits a minimal PATH from launchd /
-    // systemd — typically just /usr/bin:/bin:/usr/sbin:/sbin.  Tools installed
-    // via Homebrew, Docker Desktop, snap, or package managers won't be found.
-    //
-    // On macOS, /usr/libexec/path_helper merges /etc/paths and /etc/paths.d/*
-    // (which is how Homebrew, Docker Desktop, etc. register themselves).
-    // We run it first, then append a few well-known fallback directories that
-    // might not be covered.
-
+pub(crate) fn tool_search_path() -> Option<String> {
     let current = std::env::var("PATH").unwrap_or_default();
-
-    // On macOS, use path_helper to get the system-configured PATH.
-    #[cfg(target_os = "macos")]
-    let base = {
-        std::process::Command::new("/usr/libexec/path_helper")
-            .arg("-s")
-            .output()
-            .ok()
-            .and_then(|o| {
-                if !o.status.success() {
-                    return None;
-                }
-                let out = String::from_utf8_lossy(&o.stdout).to_string();
-                // Output is: PATH="..."; export PATH;
-                out.strip_prefix("PATH=\"")
-                    .and_then(|s| s.split('"').next())
-                    .map(|s| s.to_string())
-            })
-            .unwrap_or_else(|| current.clone())
-    };
-
-    #[cfg(not(target_os = "macos"))]
-    let base = current.clone();
-
-    // Well-known directories where kubectl / docker / other tools are commonly
-    // installed.  We only append ones that actually exist on disk and are not
-    // already present in the PATH string.
     let home = dirs::home_dir().unwrap_or_default();
-    let extra_dirs: Vec<std::path::PathBuf> = vec![
+    let mut extra = system_paths();
+    // Well-known directories where kubectl / docker / other tools are commonly
+    // installed, when they exist on disk.
+    let well_known: [std::path::PathBuf; 11] = [
         // Homebrew (Apple Silicon + Intel)
         "/opt/homebrew/bin".into(),
         "/opt/homebrew/sbin".into(),
@@ -145,31 +122,57 @@ fn refresh_path() {
         // User-local
         home.join("bin"),
         home.join(".local/bin"),
-        // Rancher Desktop
+        // Rancher Desktop, OrbStack, Docker Desktop (user install)
         home.join(".rd/bin"),
+        home.join(".orbstack/bin"),
+        home.join(".docker/bin"),
     ];
+    extra.extend(
+        well_known
+            .iter()
+            .filter(|dir| dir.is_dir())
+            .map(|dir| dir.to_string_lossy().into_owned()),
+    );
+    append_missing(&current, &extra)
+}
 
-    let mut parts: Vec<String> = base.split(':').map(|s| s.to_string()).collect();
-    let mut changed = false;
-    for dir in &extra_dirs {
-        let s = dir.to_string_lossy().into_owned();
-        if dir.is_dir() && !parts.contains(&s) {
-            parts.push(s);
-            changed = true;
+/// PATH entries macOS configures in /etc/paths and /etc/paths.d (which is how
+/// Docker Desktop and others register themselves).
+#[cfg(target_os = "macos")]
+fn system_paths() -> Vec<String> {
+    let Ok(output) = Command::new("/usr/libexec/path_helper").arg("-s").output() else {
+        return Vec::new();
+    };
+    // Output is: PATH="..."; export PATH;
+    String::from_utf8_lossy(&output.stdout)
+        .strip_prefix("PATH=\"")
+        .and_then(|s| s.split('"').next())
+        .map(|s| s.split(':').map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn system_paths() -> Vec<String> {
+    Vec::new()
+}
+
+/// `current` with each entry of `extra` it lacks appended, or `None` when it
+/// lacks none.
+#[cfg(not(target_os = "windows"))]
+fn append_missing(current: &str, extra: &[String]) -> Option<String> {
+    let mut parts: Vec<&str> = current.split(':').filter(|p| !p.is_empty()).collect();
+    let before = parts.len();
+    for dir in extra {
+        if !dir.is_empty() && !parts.contains(&dir.as_str()) {
+            parts.push(dir);
         }
     }
+    (parts.len() > before).then(|| parts.join(":"))
+}
 
-    // Also merge back anything from the original PATH that path_helper may
-    // have missed (e.g. entries added by the parent shell).
-    for entry in current.split(':') {
-        if !entry.is_empty() && !parts.iter().any(|p| p == entry) {
-            parts.push(entry.to_string());
-            changed = true;
-        }
-    }
-
-    if changed {
-        let new_path = parts.join(":");
+#[cfg(not(target_os = "windows"))]
+fn refresh_path() {
+    if let Some(new_path) = tool_search_path() {
         tracing::debug!("refreshed PATH: {}", new_path);
         // SAFETY: preflight checks run sequentially on a single blocking
         // thread before any concurrent readers.
@@ -223,7 +226,7 @@ pub struct PreflightCheck {
 
 /// Description suffix for a dependency that is installed but whose daemon is
 /// not running. Its `install_command` starts the daemon rather than installing.
-const DAEMON_NOT_RUNNING: &str = "(daemon not running)";
+pub(crate) const DAEMON_NOT_RUNNING: &str = "(daemon not running)";
 
 impl PreflightCheck {
     /// True when `install_command` starts an already-installed dependency, so
@@ -706,7 +709,8 @@ async fn run_kubestudio_checks() -> Vec<PreflightCheck> {
 /// prerequisite there. On macOS and Linux the connector runs natively when
 /// no sandbox backend is available (pick's `resolve_shell_mode` coerces
 /// Proot → Native), so a sandbox backend is optional — not a prerequisite —
-/// and no failing check must be emitted for its absence.
+/// and no failing check must be emitted for its absence. macOS gets a
+/// non-blocking warning instead (see [`crate::container_runtime`]).
 fn pick_requires_sandbox_backend(os: HostOs) -> bool {
     os == HostOs::Windows
 }
@@ -773,11 +777,14 @@ fn check_sandbox_backend() -> PreflightCheck {
 
 /// Step-1 (device-posture) checks for the Pick connector.
 ///
-/// On platforms where Pick does not require a Linux sandbox backend
-/// (macOS, Linux) there are no device prerequisites, so the returned group
-/// is empty and the wizard proceeds straight to registration. On Windows a
-/// single combined check is emitted: WSL 2 or Docker must be present.
+/// On Linux there are no device prerequisites, so the returned group is empty
+/// and the wizard proceeds straight to registration. On macOS a missing
+/// container runtime is a warning. On Windows a single combined check is
+/// emitted: WSL 2 or Docker must be present.
 async fn run_pick_checks(os: HostOs) -> Vec<PreflightCheck> {
+    if os == HostOs::MacOs {
+        return vec![crate::container_runtime::check_macos_runtime().await];
+    }
     if !pick_requires_sandbox_backend(os) {
         return Vec::new();
     }
@@ -1229,13 +1236,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_pick_checks_omits_sandbox_check_outside_windows() {
-        // macOS and Linux run Pick natively when no sandbox backend is
-        // available, so the step-1 group is empty — the wizard must not
-        // nag about a sandbox. These paths return before probing, so the
-        // test is side-effect free.
-        assert!(run_pick_checks(HostOs::MacOs).await.is_empty());
+    async fn run_pick_checks_is_empty_on_linux() {
+        // Linux runs Pick natively when no sandbox backend is available, so
+        // the wizard must not nag about a sandbox.
         assert!(run_pick_checks(HostOs::Linux).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn run_pick_checks_never_blocks_on_macos() {
+        // The status depends on the host; a missing runtime is a warning.
+        let checks = run_pick_checks(HostOs::MacOs).await;
+        assert_eq!(checks.len(), 1);
+        assert_ne!(checks[0].status, CheckStatus::Failed);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn append_missing_adds_tool_dirs_to_a_finder_path() {
+        let extra = ["/usr/bin".to_string(), "/opt/homebrew/bin".to_string()];
+        assert_eq!(
+            append_missing("/usr/bin:/bin", &extra).as_deref(),
+            Some("/usr/bin:/bin:/opt/homebrew/bin")
+        );
+        assert_eq!(append_missing("/opt/homebrew/bin:/usr/bin", &extra), None);
     }
 
     #[tokio::test]
