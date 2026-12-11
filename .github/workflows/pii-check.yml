@@ -17,6 +17,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Run diff-input regression tests
+        run: bash scripts/test-pii-diff-input.sh
+
       - name: Run scanner regression tests
         run: bash scripts/test-check-pii.sh
 
@@ -81,16 +84,13 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          echo "Scanning diff for added lines between $BASE_SHA..$HEAD_SHA"
-          # Only scan added lines (lines starting with '+' but not '+++') to avoid
-          # tripping on unchanged historical content or on removal of bad content.
-          # `|| true` keeps a deletion-only diff (grep finds nothing, exits 1)
-          # from failing the step under the runner's `pipefail` shell.
-          added="$(
-            git diff "$BASE_SHA..$HEAD_SHA" -- . ':!scripts/check-pii.sh' ':!.github/workflows/pii-check.yml' \
-              | grep -E '^\+[^+]' || true
-          )"
-          printf '%s\n' "$added" | scripts/check-pii.sh
+          echo "Scanning added lines and added/renamed paths between $BASE_SHA..$HEAD_SHA"
+          # pii-diff-input.sh prints the added lines and the added/renamed
+          # paths (see its header for why each form is scanned); the
+          # pre-commit hook uses the same script for staged changes. Under the
+          # runner's `pipefail` shell a git failure there fails this step
+          # instead of passing an empty scan.
+          bash scripts/pii-diff-input.sh "$BASE_SHA..$HEAD_SHA" | scripts/check-pii.sh
 
   # Notice-only companion to check-pii for fork PRs, where the job above is
   # skipped because the PII_NAMES secret is withheld. It surfaces a clear
