@@ -45,6 +45,26 @@ else
     echo "  WARNING: $SCANNER not found or not executable, skipping PII check"
 fi
 
+# 2b. Customer tenant IDs (<region>-prd-c-<name>) in what the staged changes
+# add, file names included. No name list needed; see scripts/check-tenant-ids.sh.
+# The diff goes to a file first, so a git failure stops the hook (set -e)
+# instead of handing the scanner empty input, and NUL bytes survive; --text and
+# the --no-* flags keep attributes and config from hiding added lines.
+TENANT_SCANNER="$(git rev-parse --show-toplevel)/scripts/check-tenant-ids.sh"
+if [[ -x "$TENANT_SCANNER" ]]; then
+    echo "  Checking for customer tenant IDs..."
+    staged_diff="$(mktemp)"
+    trap 'rm -f "$staged_diff"' EXIT
+    git diff --cached --text --no-color --no-ext-diff --no-textconv > "$staged_diff"
+    "$TENANT_SCANNER" --diff < "$staged_diff" >&2 || {
+        echo "" >&2
+        echo "Commit blocked: customer tenant ID found in staged changes (or the scan failed)." >&2
+        exit 1
+    }
+else
+    echo "  WARNING: $TENANT_SCANNER not found or not executable, skipping tenant-ID check"
+fi
+
 # 3. Cargo fmt - check formatting
 echo "  Checking formatting (cargo fmt)..."
 cargo fmt --all -- --check
