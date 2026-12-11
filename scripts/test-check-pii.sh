@@ -130,6 +130,63 @@ else
     fail=$((fail + 1)); printf 'FAIL: backslash in a file name was not printed as written\n' >&2
 fi
 
+# --- lines that are not valid UTF-8 ---
+# BSD grep (macOS) in a UTF-8 locale never matches a line holding an invalid
+# byte, and BSD cut stops at one. These run in a UTF-8 locale: under C there is
+# nothing to catch. CI's GNU grep matches such a line either way, so the cases
+# that fail without the fix fail only on macOS.
+utf8_locale=""
+for candidate in en_US.UTF-8 C.UTF-8 C.utf8; do
+    if [[ "$(LC_ALL="$candidate" locale charmap 2> /dev/null)" == "UTF-8" ]]; then
+        utf8_locale="$candidate"
+        break
+    fi
+done
+# expect_utf8 <want-exit> <want-line> <desc> <names> <input>
+# <want-line> is the line number a redacted hit must report, or '' for none.
+expect_utf8() {
+    local want="$1" want_line="$2" desc="$3" names="$4" input="$5" rc=0 out
+    out="$(printf '%s\n' "$input" | env -u PII_NAMES_FILE PII_NAMES="$names" PII_REDACT=1 \
+        LC_ALL="$utf8_locale" "$SCANNER" 2>&1)" || rc=$?
+    if [[ "$rc" == "$want" ]] \
+        && { [[ -z "$want_line" ]] || grep -qx "stdin:${want_line}: \[PII match redacted\]" <<< "$out"; }; then
+        pass=$((pass + 1))
+    else
+        fail=$((fail + 1))
+        printf 'FAIL: %s (want exit %s line %s, got exit %s)\n' "$desc" "$want" "${want_line:-none}" "$rc" >&2
+    fi
+}
+if [[ -z "$utf8_locale" ]]; then
+    fail=$((fail + 1)); printf 'FAIL: no UTF-8 locale to run the invalid-byte cases in\n' >&2
+else
+    expect_utf8 1 2 "name on a line with a stray byte" "acmefake" $'ok\ncaf\xe9 acmefake here'
+    expect_utf8 1 2 "joined name on a line with a stray byte" "acmefake" $'ok\ncaf\xe9 x_acmefake_y'
+    expect_utf8 1 2 "camelCase name on a line with a stray byte" "acmefake" $'ok\ncaf\xe9 myAcmefakeId'
+    # Splitting camelCase hides this one, so only the spaced copy can find it.
+    expect_utf8 1 2 "differently cased name beside a stray byte" "acmefake" $'ok\ncaf\xe9 x_acmeFake_y'
+    expect_utf8 1 3 "name on a valid line after a stray byte" "acmefake" $'ok\ncaf\xe9\nacmefake'
+    expect_utf8 1 1 "name beside a truncated character" "acmefake" $'acmefake \xe2\x82'
+    expect_utf8 1 1 "name beside an overlong encoding" "acmefake" $'acmefake \xc0\xaf'
+    expect_utf8 1 1 "name beside an overlong 3-byte form" "acmefake" $'acmefake \xe0\x80\xaf'
+    expect_utf8 1 1 "name beside an overlong 4-byte form" "acmefake" $'acmefake \xf0\x80\x80\xaf'
+    expect_utf8 1 1 "name beside an encoded surrogate" "acmefake" $'acmefake \xed\xa0\x80'
+    expect_utf8 1 1 "name beside a too-large code point" "acmefake" $'acmefake \xf4\x90\x80\x80'
+    expect_utf8 0 "" "stray byte without a name is clean" "acmefake" $'caf\xe9 noir'
+    # Valid UTF-8 keeps its locale rules: an accented letter is part of the word
+    # it is in, and folds case.
+    expect_utf8 0 "" "accented letter is not a word boundary" "caf" $'un caf\xc3\xa9 noir'
+    # One character from each row of the well-formed UTF-8 table, so no valid line
+    # is taken for an invalid one.
+    expect_utf8 0 "" "valid 2-byte character is not a stray byte" "caf" $'caf\xc3\xa9 \xc2\xa9'
+    expect_utf8 0 "" "valid e0 character is not a stray byte" "caf" $'caf\xc3\xa9 \xe0\xa4\x85'
+    expect_utf8 0 "" "valid 3-byte character is not a stray byte" "caf" $'caf\xc3\xa9 \xe2\x82\xac'
+    expect_utf8 0 "" "valid ed character is not a stray byte" "caf" $'caf\xc3\xa9 \xed\x95\x9c'
+    expect_utf8 0 "" "valid f0 character is not a stray byte" "caf" $'caf\xc3\xa9 \xf0\x9f\x98\x80'
+    expect_utf8 0 "" "valid f1-f3 character is not a stray byte" "caf" $'caf\xc3\xa9 \xf3\xa0\x80\x81'
+    expect_utf8 0 "" "valid f4 character is not a stray byte" "caf" $'caf\xc3\xa9 \xf4\x80\x80\x81'
+    expect_utf8 1 1 "accented name folds case" $'m\xc3\xbcllerfake' $'x M\xc3\x9cLLERFAKE y'
+fi
+
 # A hit found only after splitting reports the line it is on, shows the line as
 # written when not redacted, and never shows it when redacted.
 loc_out="$(printf 'clean line\nfoo_acmefake_bar\n' \

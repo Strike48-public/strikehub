@@ -78,6 +78,23 @@ split_camel_case() {
     LC_ALL=C sed -E 's/([a-z])([A-Z])/\1 \2/g; s/([A-Z])([A-Z][a-z])/\1 \2/g'
 }
 
+# Blank every line that is valid UTF-8, keeping the line numbering, so that what
+# is left is the lines a UTF-8 grep may skip. One alternative per row of the
+# well-formed UTF-8 table (Unicode, table 3-7); ASCII is written as "not a high
+# byte" because a NUL cannot appear in an argument.
+only_invalid_utf8_lines() {
+    local tail=$'[\x80-\xbf]'
+    local char=$'[^\x80-\xff]'
+    char+=$'|[\xc2-\xdf]'"${tail}"
+    char+=$'|\xe0[\xa0-\xbf]'"${tail}"
+    char+=$'|[\xe1-\xec\xee\xef]'"${tail}${tail}"
+    char+=$'|\xed[\x80-\x9f]'"${tail}"
+    char+=$'|\xf0[\x90-\xbf]'"${tail}${tail}"
+    char+=$'|[\xf1-\xf3]'"${tail}${tail}${tail}"
+    char+=$'|\xf4[\x80-\x8f]'"${tail}${tail}"
+    LC_ALL=C sed -E "s/^(${char})*\$//"
+}
+
 # Match the banned names against the stream on this function's stdin.
 #
 # Matching is FIXED-STRING (grep -F), not regex: a customer name may contain
@@ -100,11 +117,19 @@ split_camel_case() {
 # plain scan caught is lost. The copies keep the line numbering of the input,
 # and a hit in either is reported against the original line.
 #
+# BSD grep (macOS) in a UTF-8 locale never matches a line that holds an invalid
+# byte, so such lines are matched a second time in the C locale. Only those: the
+# C locale takes every accented letter for a word boundary, so on a valid line
+# it would find the name 'caf' in the word 'café'.
+# Known gap there: a non-ASCII name in a different case is not matched, because
+# the C locale folds ASCII case only. CI's GNU grep does match it.
+#
 # Reads the named file, or this function's stdin when no file is given.
 # Returns 1 if a name was found, 0 if clean; exits 2 if grep or a rewrite fails.
 match_stream() {
     local label="$1" src="${2:-}"
     local spaced="${WORK_DIR}/spaced" split="${WORK_DIR}/split"
+    local spaced_raw="${WORK_DIR}/spaced-raw" split_raw="${WORK_DIR}/split-raw"
     # The caller runs this function under '||', which turns 'set -e' off in
     # here, so each step is checked by hand: a copy that failed to write would
     # otherwise be scanned empty and read as clean.
@@ -114,16 +139,23 @@ match_stream() {
     fi
     underscores_to_spaces < "$src" > "$spaced" || prepare_failed "$label"
     split_camel_case < "$spaced" > "$split" || prepare_failed "$label"
+    only_invalid_utf8_lines < "$spaced" > "$spaced_raw" || prepare_failed "$label"
+    only_invalid_utf8_lines < "$split" > "$split_raw" || prepare_failed "$label"
 
-    local variant out rc hits=""
-    for variant in "$spaced" "$split"; do
+    local variant out rc nums hits="" locale="${LC_ALL:-${LC_CTYPE:-${LANG:-C}}}"
+    for variant in "$spaced" "$split" "$spaced_raw" "$split_raw"; do
         rc=0
+        if [[ "$variant" == *-raw ]]; then locale=C; fi
         # -F fixed strings, -i case-insensitive, -w whole-word, -n line numbers,
         # -a so a NUL byte cannot replace the numbered lines with a one-line
         # "Binary file matches" notice.
-        out="$(grep -Fiwna -f "$NAMES_FILE" -- "$variant" 2>/dev/null)" || rc=$?
+        out="$(LC_ALL="$locale" grep -Fiwna -f "$NAMES_FILE" -- "$variant" 2>/dev/null)" || rc=$?
         case "$rc" in
-            0) hits+="$(cut -d: -f1 <<< "$out")"$'\n' ;;
+            0)
+                # In the C locale: BSD cut stops at a byte it cannot decode.
+                nums="$(LC_ALL=C cut -d: -f1 <<< "$out")" || prepare_failed "$label"
+                hits+="${nums}"$'\n'
+                ;;
             1) : ;; # no match in this copy
             *)
                 echo "ERROR: PII scanner grep failed (exit $rc) while scanning ${label}." >&2
