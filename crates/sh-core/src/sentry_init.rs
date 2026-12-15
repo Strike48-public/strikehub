@@ -404,6 +404,14 @@ pub fn instrumented_spans_only(metadata: &tracing::Metadata<'_>) -> bool {
     INSTRUMENTED_SPANS.contains(&metadata.name())
 }
 
+/// True for the forwarded connector stdout/stderr lines (issue #57). The
+/// desktop app's Sentry layer ignores these: they belong in strikehub.log
+/// and the per-connector log file, not in Sentry breadcrumbs — connector
+/// output can carry scan targets and other engagement data.
+pub fn is_connector_output(metadata: &tracing::Metadata<'_>) -> bool {
+    metadata.target() == crate::connector_output::LOG_TARGET
+}
+
 // ── User interaction tracking ──────────────────────────────────────────
 
 /// Track a user action or navigation event.

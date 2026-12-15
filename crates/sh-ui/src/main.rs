@@ -36,7 +36,19 @@ fn main() {
         // here alongside the span allow-list. Whatever does get captured is
         // additionally deduped by message in sh_core::sentry_init::before_send
         // (issue #71).
-        .with(sentry_tracing::layer().span_filter(sh_core::sentry_init::instrumented_spans_only));
+        .with(
+            sentry_tracing::layer()
+                .span_filter(sh_core::sentry_init::instrumented_spans_only)
+                // Forwarded connector stdout/stderr (issue #57) stays in the
+                // local logs only — never Sentry breadcrumbs.
+                .event_filter(|md| {
+                    if sh_core::sentry_init::is_connector_output(md) {
+                        sentry_tracing::EventFilter::Ignore
+                    } else {
+                        sentry_tracing::default_event_filter(md)
+                    }
+                }),
+        );
 
     #[cfg(not(feature = "sentry"))]
     let registry = tracing_subscriber::registry()
