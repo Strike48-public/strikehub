@@ -6,6 +6,7 @@ pub mod config;
 pub mod connector_fetch;
 pub mod connector_seed;
 pub mod connector_version;
+mod container_runtime;
 pub mod embedded;
 pub mod error;
 pub mod ipc;

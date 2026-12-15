@@ -272,6 +272,7 @@ pub fn PreflightOverlay(
                                 rsx! {
                                     PreflightGroup {
                                         group: group.clone(),
+                                        on_recheck,
                                         collapsed: is_collapsed,
                                         on_toggle: {
                                             let gid = gid.clone();
@@ -371,6 +372,7 @@ pub fn PreflightOverlay(
                                     rsx! {
                                         PreflightGroup {
                                             group: rg.clone(),
+                                            on_recheck,
                                             collapsed: is_collapsed,
                                             on_toggle: {
                                                 let gid = gid.clone();
@@ -462,7 +464,12 @@ pub fn PreflightOverlay(
 }
 
 #[component]
-fn PreflightGroup(group: PreflightResult, collapsed: bool, on_toggle: EventHandler<()>) -> Element {
+fn PreflightGroup(
+    group: PreflightResult,
+    collapsed: bool,
+    on_toggle: EventHandler<()>,
+    on_recheck: EventHandler<()>,
+) -> Element {
     let check_count = group.checks.len();
     let pass_count = group
         .checks
@@ -490,7 +497,7 @@ fn PreflightGroup(group: PreflightResult, collapsed: bool, on_toggle: EventHandl
             if !collapsed {
                 div { class: "preflight-group-body",
                     for check in group.checks.iter() {
-                        PreflightCheckItem { check: check.clone() }
+                        PreflightCheckItem { check: check.clone(), on_recheck }
                     }
                 }
             }
@@ -499,7 +506,7 @@ fn PreflightGroup(group: PreflightResult, collapsed: bool, on_toggle: EventHandl
 }
 
 #[component]
-fn PreflightCheckItem(check: PreflightCheck) -> Element {
+fn PreflightCheckItem(check: PreflightCheck, on_recheck: EventHandler<()>) -> Element {
     let (status_class, status_icon) = match check.status {
         CheckStatus::Checking => ("checking", "\u{23f3}"),
         CheckStatus::Passed => ("passed", "\u{2714}"),
@@ -528,7 +535,7 @@ fn PreflightCheckItem(check: PreflightCheck) -> Element {
                 if shows_hint && !check.install_hint.is_empty() {
                     pre { class: "preflight-install-hint", "{check.install_hint}" }
                 }
-                if check.status == CheckStatus::Failed && has_install_cmd {
+                if shows_hint && has_install_cmd {
                     div { class: "preflight-install-action",
                         button {
                             class: "preflight-btn-install",
@@ -540,8 +547,12 @@ fn PreflightCheckItem(check: PreflightCheck) -> Element {
                                     install_output.set(None);
                                     spawn(async move {
                                         let result = run_install_command(&cmd).await;
-                                        install_output.set(Some(result));
+                                        let succeeded = result.is_ok();
+                                        install_output.set(Some(result.unwrap_or_else(|e| e)));
                                         installing.set(false);
+                                        if succeeded {
+                                            on_recheck.call(());
+                                        }
                                     });
                                 }
                             },
@@ -562,8 +573,9 @@ fn PreflightCheckItem(check: PreflightCheck) -> Element {
     }
 }
 
-/// Run an install command in a background thread and return the output.
-async fn run_install_command(command: &str) -> String {
+/// Run an install command in a background thread and return its output, as
+/// `Err` when it failed.
+async fn run_install_command(command: &str) -> Result<String, String> {
     let cmd = command.to_string();
     let result = tokio::task::spawn_blocking(move || {
         #[cfg(target_os = "windows")]
@@ -590,28 +602,37 @@ async fn run_install_command(command: &str) -> String {
             let lower = combined.to_lowercase();
 
             // Treat "already installed" / "successfully installed" as success
-            // even if the exit code is non-zero (winget does this).
-            if output.status.success()
-                || lower.contains("successfully installed")
-                || lower.contains("already installed")
-            {
+            // even if the exit code is non-zero (winget does this). Only on
+            // Windows: brew prints "already installed" before a later step of
+            // the same command can fail.
+            let winget_ok = cfg!(target_os = "windows")
+                && (lower.contains("successfully installed")
+                    || lower.contains("already installed"));
+            if output.status.success() || winget_ok {
                 let msg = combined.trim().to_string();
-                if msg.is_empty() {
+                Ok(if msg.is_empty() {
                     "Installed successfully.".into()
                 } else {
                     msg
-                }
+                })
             } else {
-                format!("Install failed:\n{}", combined.trim())
+                Err(format!("Command failed:\n{}", combined.trim()))
             }
         }
-        Ok(Err(e)) => format!("Failed to run command: {}", e),
-        Err(e) => format!("Failed to run command: {}", e),
+        Ok(Err(e)) => Err(format!("Failed to run command: {}", e)),
+        Err(e) => Err(format!("Failed to run command: {}", e)),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_command_is_an_error_even_if_brew_says_already_installed() {
+        let result = super::run_install_command("echo colima is already installed; exit 1").await;
+        assert!(result.is_err());
+    }
+
     use super::*;
 
     fn reg_group(process: CheckStatus, registration: CheckStatus) -> PreflightResult {

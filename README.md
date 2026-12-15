@@ -285,7 +285,9 @@ Before a connector starts, `sh-core` runs device prerequisite checks (kubectl,
 to fix a failed check; `PreflightCheck::is_start_action()` is true when that command
 starts an already-installed dependency whose daemon is stopped, so the wizard offers
 a "Start" button instead of "Install". Checks may also report a non-blocking
-`Warning` (currently only the Platform check; see [Supported Platforms](#supported-platforms)).
+`Warning`: the Platform check (see [Supported Platforms](#supported-platforms)) and, on
+macOS, Pick's container runtime check. Any running Docker Desktop, OrbStack or colima
+passes it; without one Pick runs its tools directly on the Mac, unsandboxed.
 See `crates/sh-core/src/preflight.rs`.
 
 ### Observability
