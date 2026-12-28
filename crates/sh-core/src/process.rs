@@ -548,7 +548,7 @@ fn all_pids_bounded() -> Vec<u32> {
                 )
             };
             if rc == 0 {
-                for chunk in buf[..size].chunks_exact(4) {
+                for chunk in buf[..size].as_chunks::<4>().0 {
                     let pid = i32::from_ne_bytes([
                         chunk[0] as u8,
                         chunk[1] as u8,

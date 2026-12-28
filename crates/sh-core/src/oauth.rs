@@ -385,6 +385,7 @@ fn callback_port(base: &str) -> u16 {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
     use axum::Json;
