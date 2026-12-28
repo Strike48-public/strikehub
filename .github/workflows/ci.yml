@@ -57,12 +57,18 @@ jobs:
     outputs:
       sh-ui: ${{ steps.filter.outputs.sh-ui }}
     steps:
-      - uses: dorny/paths-filter@v4
-        id: filter
+      # A pull_request checkout is the merge commit; its first parent is the
+      # base branch, so depth 2 is enough to list what the PR changes.
+      - uses: actions/checkout@v4
         with:
-          filters: |
-            sh-ui:
-              - 'crates/sh-ui/**'
+          fetch-depth: 2
+      - id: filter
+        run: |
+          if git diff --quiet HEAD^1 HEAD -- crates/sh-ui; then
+            echo "sh-ui=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "sh-ui=true" >> "$GITHUB_OUTPUT"
+          fi
 
   clippy-macos:
     name: Clippy (macOS)
@@ -80,7 +86,7 @@ jobs:
           key: macos-${{ runner.arch }}-clippy
       # Clippy only (no test run): this is compile/lint coverage for the
       # macOS-only code, not a functional check.
-      - run: cargo clippy --all-targets --no-default-features --features desktop -p sh-ui -- -D warnings
+      - run: cargo clippy --all-targets --no-default-features --features desktop,inspector -p sh-ui -- -D warnings
 
   test:
     name: Test
@@ -122,6 +128,24 @@ jobs:
       - name: cargo test — Job Object runtime (x86_64-pc-windows-msvc)
         run: cargo test -p sh-core --target x86_64-pc-windows-msvc job
 
+  check-windows-arm64:
+    name: Check (Windows arm64)
+    runs-on: windows-11-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: aarch64-pc-windows-msvc-check
+      # Compile proof for the arm64 Windows target (native ARM runner):
+      # the Windows ARM MSI is only built by release.yml (tag pushes or a
+      # workflow_dispatch dry run), so without this, PRs could land with
+      # the arm64 half of the app never compiled.
+      - name: cargo check (aarch64-pc-windows-msvc)
+        run: cargo check --all-targets -p sh-core --target aarch64-pc-windows-msvc
+      - name: cargo test — Job Object runtime (aarch64-pc-windows-msvc)
+        run: cargo test -p sh-core --target aarch64-pc-windows-msvc job
+
   build-server:
     name: Build Server
     runs-on: ubuntu-latest
@@ -156,7 +180,11 @@ jobs:
           - os: macos-15-intel
             arch: x86_64
             target: x86_64-apple-darwin
-          - os: macos-14
+          # macos-26: the current GA ARM Mac image (macos-latest since
+          # 2026-06); the old label's ARM pool was retired by GitHub, which
+          # cancelled the aarch64 DMG on the 2026-11-07 main build. macOS 26
+          # is arm64-only, so the Intel build stays on macos-15-intel.
+          - os: macos-26
             arch: aarch64
             target: aarch64-apple-darwin
     steps:

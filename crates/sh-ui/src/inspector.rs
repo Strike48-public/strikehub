@@ -41,12 +41,11 @@
 //! Companion CLI: `tools/strikehub-inspect.py`.
 //!
 //! Mac verification (objc/`msg_send!` correctness only surfaces at runtime,
-//! and the cfg(macos) code below is the one part of the app no
-//! Linux/Windows CI job compiles — run on macOS after any change to this
-//! module):
+//! which no CI job does: the macOS CI job only compiles and lints the
+//! cfg(macos) code below — run on macOS after any change to this module):
 //!
 //! ```text
-//! STRIKEHUB_INSPECTOR=1 cargo run              # prints STRIKEHUB_INSPECTOR_SOCKET=...
+//! STRIKEHUB_INSPECTOR=1 cargo run -p sh-ui --features inspector  # prints STRIKEHUB_INSPECTOR_SOCKET=...
 //! python3 tools/strikehub-inspect.py eval ''   # {"cmd":"eval","js":""}
 //! python3 tools/strikehub-inspect.py eval "'é'" # {"cmd":"eval","js":"'é'"}
 //! ```
@@ -116,6 +115,52 @@ pub mod policy {
     /// out: `{"ok":false,"error":"main-thread busy"}`.
     pub fn main_thread_busy_response() -> serde_json::Value {
         serde_json::json!({ "ok": false, "error": MAIN_THREAD_BUSY_ERROR })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn hop_timeout_is_capped_at_10_seconds() {
+            // #140: the old 60s bound let one slow eval starve every other
+            // inspector client; the bound must be 10s (well under 60s).
+            assert_eq!(MAIN_THREAD_HOP_TIMEOUT, Duration::from_secs(10));
+            assert!(MAIN_THREAD_HOP_TIMEOUT < Duration::from_secs(60));
+        }
+
+        #[test]
+        fn conn_idle_timeout_is_5_minutes() {
+            assert_eq!(CONN_IDLE_TIMEOUT, Duration::from_secs(300));
+        }
+
+        #[test]
+        fn busy_response_is_ok_false_with_busy_error() {
+            let v = main_thread_busy_response();
+            assert_eq!(v.get("ok"), Some(&serde_json::json!(false)));
+            assert_eq!(
+                v.get("error"),
+                Some(&serde_json::json!(MAIN_THREAD_BUSY_ERROR))
+            );
+            // Exactly the two documented keys, nothing else.
+            assert_eq!(v.as_object().map(|o| o.len()), Some(2));
+        }
+
+        #[test]
+        fn busy_response_stays_single_line_json() {
+            // Inspector responses are newline-delimited; the busy response
+            // must fit on one line so framing stays intact.
+            let s = serde_json::to_string(&main_thread_busy_response()).unwrap();
+            assert!(!s.contains('\n'));
+            let reparsed: serde_json::Value = serde_json::from_str(&s).unwrap();
+            assert_eq!(reparsed.get("ok"), Some(&serde_json::json!(false)));
+            assert_eq!(
+                reparsed.get("error"),
+                Some(&serde_json::json!("main-thread busy"))
+            );
+        }
+    }
+}
 
 // ------------------------------------------------------------------
 // Bounded snapshot result cache (pure, platform-independent)
@@ -227,44 +272,6 @@ mod snapshot_cache {
     #[cfg(test)]
     mod tests {
         use super::*;
-
-        #[test]
-        fn hop_timeout_is_capped_at_10_seconds() {
-            // #140: the old 60s bound let one slow eval starve every other
-            // inspector client; the bound must be 10s (well under 60s).
-            assert_eq!(MAIN_THREAD_HOP_TIMEOUT, Duration::from_secs(10));
-            assert!(MAIN_THREAD_HOP_TIMEOUT < Duration::from_secs(60));
-        }
-
-        #[test]
-        fn conn_idle_timeout_is_5_minutes() {
-            assert_eq!(CONN_IDLE_TIMEOUT, Duration::from_secs(300));
-        }
-
-        #[test]
-        fn busy_response_is_ok_false_with_busy_error() {
-            let v = main_thread_busy_response();
-            assert_eq!(v.get("ok"), Some(&serde_json::json!(false)));
-            assert_eq!(
-                v.get("error"),
-                Some(&serde_json::json!(MAIN_THREAD_BUSY_ERROR))
-            );
-            // Exactly the two documented keys, nothing else.
-            assert_eq!(v.as_object().map(|o| o.len()), Some(2));
-        }
-
-        #[test]
-        fn busy_response_stays_single_line_json() {
-            // Inspector responses are newline-delimited; the busy response
-            // must fit on one line so framing stays intact.
-            let s = serde_json::to_string(&main_thread_busy_response()).unwrap();
-            assert!(!s.contains('\n'));
-            let reparsed: serde_json::Value = serde_json::from_str(&s).unwrap();
-            assert_eq!(reparsed.get("ok"), Some(&serde_json::json!(false)));
-            assert_eq!(
-                reparsed.get("error"),
-                Some(&serde_json::json!("main-thread busy"))
-            );
 
         /// A cache holding `data-<key>` for each key, inserted in order
         /// (so the last key is the MRU).
@@ -422,18 +429,15 @@ mod server {
         std::thread::Builder::new()
             .name("insp-accept".into())
             .spawn(move || {
-                for stream in listener.incoming() {
-                    if let Ok(stream) = stream {
-                        // One thread per accepted connection (issue #140):
-                        // the acceptor must never block on an in-flight
-                        // command — a slow `eval` on one client used to hold
-                        // the sequential accept loop and starve every
-                        // subsequent client.
-                        std::thread::Builder::new()
-                            .name("insp-conn".into())
-                            .spawn(move || handle_conn(stream))
-                            .ok();
-                    }
+                for stream in listener.incoming().flatten() {
+                    // One thread per accepted connection (issue #140): the
+                    // acceptor must never block on an in-flight command — a
+                    // slow `eval` on one client used to hold the sequential
+                    // accept loop and starve every subsequent client.
+                    std::thread::Builder::new()
+                        .name("insp-conn".into())
+                        .spawn(move || handle_conn(stream))
+                        .ok();
                 }
             })?;
 
@@ -534,7 +538,7 @@ mod server {
                                 let mut cache =
                                     SNAPSHOT_CACHE.lock().unwrap_or_else(|p| p.into_inner());
                                 let _evicted = cache.insert(wv_key, b64);
-                                cache.get(wv_key).map(String::clone)
+                                cache.get(wv_key).cloned()
                             };
                             match png_b64 {
                                 Some(png_b64) => {
@@ -815,7 +819,7 @@ mod server {
         let live_keys: std::collections::HashSet<u64> =
             live.iter().map(|p| *p as usize as u64).collect();
         let mut cache = SNAPSHOT_CACHE.lock().unwrap_or_else(|p| p.into_inner());
-        cache.retain_live(|key| live_keys.contains(key));
+        cache.retain_live(|key| live_keys.contains(&key));
     }
 
     /// Depth-first search of the NSWindow/view hierarchy for a WKWebView.
