@@ -150,8 +150,12 @@ jobs:
         with:
           key: ${{ matrix.target }}-dmg
 
-      - name: Install rsvg-convert and protobuf
-        run: brew install librsvg protobuf
+      # Not brew: Homebrew has no Intel Mac bottles for protobuf, so it builds
+      # protobuf and its dependencies from source.
+      - name: Install protoc
+        uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ github.token }}
 
       # Load refs + bake connector timestamps BEFORE the strikehub build, so
       # build.rs picks up STRIKEHUB_BUNDLED_*_TS at compile time (the runtime

@@ -62,35 +62,10 @@ if [ -f "dist/pentest-agent" ]; then
     chmod +x "$APP_DIR/Contents/MacOS/pentest-agent"
 fi
 
-# Convert SVG icon to icns if possible
-ICON_SRC="crates/sh-ui/src/assets/icons/strike48-appicon.svg"
-if command -v sips &> /dev/null && command -v iconutil &> /dev/null; then
-    echo "Generating app icon..."
-    ICONSET_DIR="StrikeHub.iconset"
-    mkdir -p "$ICONSET_DIR"
-
-    # Use rsvg-convert if available, otherwise fall back to sips
-    if command -v rsvg-convert &> /dev/null; then
-        for size in 16 32 64 128 256 512; do
-            rsvg-convert -w $size -h $size "$ICON_SRC" -o "$ICONSET_DIR/icon_${size}x${size}.png"
-            double=$((size * 2))
-            rsvg-convert -w $double -h $double "$ICON_SRC" -o "$ICONSET_DIR/icon_${size}x${size}@2x.png"
-        done
-    else
-        echo "Warning: rsvg-convert not found, using placeholder icon"
-        # Create a simple 512x512 PNG placeholder with sips from any available image
-        for size in 16 32 64 128 256 512; do
-            # sips cannot convert SVG, so we skip icon generation
-            true
-        done
-    fi
-
-    # Only create icns if we have PNGs
-    if ls "$ICONSET_DIR"/*.png &> /dev/null; then
-        iconutil -c icns "$ICONSET_DIR" -o "$APP_DIR/Contents/Resources/StrikeHub.icns"
-    fi
-    rm -rf "$ICONSET_DIR"
-fi
+# App icon, rendered from crates/sh-ui/src/assets/icons/strike48-appicon.svg.
+# If the SVG changes, render it again (rsvg-convert, then iconutil -c icns) and
+# commit the result.
+cp "assets/StrikeHub.icns" "$APP_DIR/Contents/Resources/StrikeHub.icns"
 
 # Create Info.plist
 cat > "$APP_DIR/Contents/Info.plist" << PLIST
