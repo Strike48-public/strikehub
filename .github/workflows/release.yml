@@ -172,8 +172,12 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      - name: Install protobuf
-        run: brew install protobuf
+      # Not brew: Homebrew has no Intel Mac bottles for protobuf, so it builds
+      # protobuf and its dependencies from source.
+      - name: Install protoc
+        uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ github.token }}
 
       - name: Build
         run: cargo build --release --target ${{ matrix.target }} --no-default-features --features desktop
