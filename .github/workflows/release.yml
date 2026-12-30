@@ -165,7 +165,8 @@ jobs:
           echo "Bundled: pick=$PICK_REF@$PICK_TS  kubestudio=$KUBESTUDIO_REF@$KS_TS"
 
       # Same Rust version as Pick: the bundled pentest-agent does not compile on
-      # Linux with 1.100 or later. Go back to stable once pick#628 is fixed.
+      # Linux with 1.100 or later. Go back to stable once PICK_REF has the
+      # pick#628 fix.
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           targets: ${{ matrix.target }}
@@ -466,7 +467,8 @@ jobs:
           pkg-config --modversion webkit2gtk-4.1 | grep -qx 2.44.0
 
       # Same Rust version as Pick: the bundled pentest-agent does not compile on
-      # Linux with 1.100 or later. Go back to stable once pick#628 is fixed.
+      # Linux with 1.100 or later. Go back to stable once PICK_REF has the
+      # pick#628 fix.
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           targets: ${{ matrix.target }}
@@ -818,7 +820,8 @@ jobs:
           echo "Bundled: pick=$PICK_REF@$PICK_TS  kubestudio=$KUBESTUDIO_REF@$KS_TS"
 
       # Same Rust version as Pick: the bundled pentest-agent does not compile on
-      # Linux with 1.100 or later. Go back to stable once pick#628 is fixed.
+      # Linux with 1.100 or later. Go back to stable once PICK_REF has the
+      # pick#628 fix.
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           targets: ${{ matrix.target }}
