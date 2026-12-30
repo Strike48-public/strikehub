@@ -104,7 +104,9 @@ jobs:
           echo "STRIKEHUB_BUNDLED_KUBESTUDIO_TS=$KS_TS" >> "$GITHUB_ENV"
           echo "Bundled: pick=$PICK_REF@$PICK_TS  kubestudio=$KUBESTUDIO_REF@$KS_TS"
 
-      - uses: dtolnay/rust-toolchain@stable
+      # Same Rust version as Pick: the bundled pentest-agent does not compile on
+      # Linux with 1.100 or later. Go back to stable once pick#628 is fixed.
+      - uses: dtolnay/rust-toolchain@1.99.1
         with:
           targets: aarch64-pc-windows-msvc
 

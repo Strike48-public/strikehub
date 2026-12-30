@@ -142,7 +142,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      # Same Rust version as Pick: the bundled pentest-agent does not compile on
+      # Linux with 1.100 or later. Go back to stable once pick#628 is fixed.
+      - uses: dtolnay/rust-toolchain@1.99.1
         with:
           targets: ${{ matrix.target }}
 
@@ -348,7 +350,9 @@ jobs:
             libjavascriptcoregtk-4.1-0=2.44.0-2 libjavascriptcoregtk-4.1-dev=2.44.0-2 gir1.2-javascriptcoregtk-4.1=2.44.0-2
           pkg-config --modversion webkit2gtk-4.1 | grep -qx 2.44.0
 
-      - uses: dtolnay/rust-toolchain@stable
+      # Same Rust version as Pick: the bundled pentest-agent does not compile on
+      # Linux with 1.100 or later. Go back to stable once pick#628 is fixed.
+      - uses: dtolnay/rust-toolchain@1.99.1
         with:
           targets: ${{ matrix.target }}
 
