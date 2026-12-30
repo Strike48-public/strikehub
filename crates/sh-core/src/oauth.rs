@@ -384,6 +384,364 @@ fn callback_port(base: &str) -> u16 {
 // PKCE helpers
 // ---------------------------------------------------------------------------
 
+/// Generate a random 32-byte code verifier, base64url-encoded (no padding).
+fn generate_code_verifier() -> String {
+    use base64::Engine;
+    use rand::RngCore;
+    let mut buf = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut buf);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf)
+}
+
+/// Compute the S256 code challenge: base64url(sha256(code_verifier)).
+fn generate_code_challenge(verifier: &str) -> String {
+    use base64::Engine;
+    let digest = sha2::Sha256::digest(verifier.as_bytes());
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest)
+}
+
+/// Shared state passed to the OAuth callback handler.
+struct CallbackState {
+    client: reqwest::Client,
+    token_endpoint: String,
+    client_id: String,
+    redirect_uri: String,
+    code_verifier: String,
+    tx: mpsc::Sender<OAuthResult>,
+    matrix_base_url: String,
+}
+
+/// Handle the OAuth callback: exchange the authorization code for tokens server-side.
+async fn handle_oauth_callback(
+    Query(query): Query<CbQuery>,
+    state: Arc<CallbackState>,
+) -> Html<String> {
+    // Check for errors from Keycloak
+    if let Some(ref err) = query.error {
+        let desc = query
+            .error_description
+            .as_deref()
+            .unwrap_or("Unknown error");
+        tracing::error!("OAuth error: {} — {}", err, desc);
+        return Html(error_page(&format!(
+            "Authentication error: {} — {}",
+            err, desc
+        )));
+    }
+
+    let code = match query.code {
+        Some(ref c) => c.clone(),
+        None => {
+            tracing::error!("OAuth callback: no authorization code received");
+            return Html(error_page(
+                "No authorization code received. Please try again.",
+            ));
+        }
+    };
+
+    tracing::info!("OAuth callback received authorization code, exchanging for tokens...");
+
+    // Exchange authorization code + PKCE verifier for tokens server-side
+    let resp = state
+        .client
+        .post(&state.token_endpoint)
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("client_id", &state.client_id),
+            ("redirect_uri", &state.redirect_uri),
+            ("code_verifier", &state.code_verifier),
+        ])
+        .send()
+        .await;
+
+    let resp = match resp {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::error!("Token exchange request failed: {}", e);
+            return Html(error_page(&format!("Token exchange failed: {}", e)));
+        }
+    };
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        tracing::error!("Token exchange failed: {} — {}", status, body);
+        return Html(error_page(&format!(
+            "Token exchange failed: {} — {}",
+            status, body
+        )));
+    }
+
+    let body: serde_json::Value = match resp.json().await {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::error!("Failed to parse token response: {}", e);
+            return Html(error_page(&format!(
+                "Failed to parse token response: {}",
+                e
+            )));
+        }
+    };
+
+    let access_token = match body.get("access_token").and_then(|v| v.as_str()) {
+        Some(t) => t.to_string(),
+        None => {
+            tracing::error!("No access_token in token response");
+            return Html(error_page("No access_token in token response"));
+        }
+    };
+
+    let refresh_token = body
+        .get("refresh_token")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+
+    tracing::info!("Token exchange successful");
+
+    // Send the tokens to the waiting OAuth flow (mpsc(1) — first send wins,
+    // duplicates from browser redirect replays are silently ignored).
+    match state.tx.try_send(OAuthResult {
+        access_token,
+        refresh_token,
+        token_endpoint: state.token_endpoint.clone(),
+        client_id: state.client_id.clone(),
+        server_handle: None, // set by the caller after recv
+    }) {
+        Ok(()) => tracing::info!("OAuth result sent to receiver"),
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            tracing::info!("OAuth result already buffered (duplicate callback, ignoring)");
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            tracing::error!("OAuth receiver dropped — sign-in task was cancelled");
+        }
+    }
+
+    Html(success_page(&state.matrix_base_url))
+}
+
+// ---------------------------------------------------------------------------
+// Keycloak discovery
+// ---------------------------------------------------------------------------
+
+/// Keycloak discovery info from Matrix publicConfig.
+struct KeycloakConfig {
+    url: String,
+    realm: String,
+    client_id: String,
+}
+
+struct OidcEndpoints {
+    authorization_endpoint: String,
+    token_endpoint: String,
+}
+
+/// POST a GraphQL query with retry + linear backoff.
+///
+/// Transient connect/DNS/TLS failures ("error sending request") previously
+/// aborted the whole sign-in flow after a single attempt, dumping the user
+/// back on the sign-in screen. Retry a few times before giving up.
+async fn gql_post_with_retry(
+    client: &reqwest::Client,
+    url: &str,
+    query: &serde_json::Value,
+    attempts: u32,
+) -> anyhow::Result<reqwest::Response> {
+    let mut last: Option<reqwest::Error> = None;
+    for attempt in 1..=attempts {
+        match client
+            .post(url)
+            .header("Content-Type", "application/json")
+            .json(query)
+            .send()
+            .await
+        {
+            Ok(r) => return Ok(r),
+            Err(e) => {
+                tracing::warn!(
+                    "GraphQL POST to {} failed (attempt {}/{}): {}",
+                    url,
+                    attempt,
+                    attempts,
+                    e
+                );
+                last = Some(e);
+                if attempt < attempts {
+                    tokio::time::sleep(std::time::Duration::from_millis(700 * attempt as u64))
+                        .await;
+                }
+            }
+        }
+    }
+    Err(anyhow::anyhow!(
+        "request failed after {} attempts: {}",
+        attempts,
+        last.map(|e| e.to_string())
+            .unwrap_or_else(|| "unknown".to_string())
+    ))
+}
+
+async fn discover_keycloak(
+    client: &reqwest::Client,
+    matrix_base: &str,
+) -> anyhow::Result<KeycloakConfig> {
+    let url = format!("{}/api/v1alpha/graphql", matrix_base);
+    let query = serde_json::json!({
+        "query": "query { publicConfig { keycloak { url realm clientId } } }"
+    });
+
+    let resp = gql_post_with_retry(client, &url, &query, 4).await?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        anyhow::bail!("publicConfig query failed: {} — {}", status, body);
+    }
+
+    let body: serde_json::Value = resp.json().await?;
+    let kc = body
+        .pointer("/data/publicConfig/keycloak")
+        .ok_or_else(|| anyhow::anyhow!("publicConfig response missing keycloak field"))?;
+
+    Ok(KeycloakConfig {
+        url: kc
+            .get("url")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow::anyhow!("keycloak.url missing"))?
+            .trim_end_matches('/')
+            .to_string(),
+        realm: kc
+            .get("realm")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow::anyhow!("keycloak.realm missing"))?
+            .to_string(),
+        client_id: kc
+            .get("clientId")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow::anyhow!("keycloak.clientId missing"))?
+            .to_string(),
+    })
+}
+
+async fn fetch_oidc_config(
+    client: &reqwest::Client,
+    keycloak_url: &str,
+    realm: &str,
+) -> anyhow::Result<OidcEndpoints> {
+    let url = format!(
+        "{}/realms/{}/.well-known/openid-configuration",
+        keycloak_url, realm
+    );
+    let resp = client.get(&url).send().await?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        anyhow::bail!("OIDC well-known fetch failed: {} — {}", status, body);
+    }
+    let body: serde_json::Value = resp.json().await?;
+    Ok(OidcEndpoints {
+        authorization_endpoint: body
+            .get("authorization_endpoint")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow::anyhow!("missing authorization_endpoint"))?
+            .to_string(),
+        token_endpoint: body
+            .get("token_endpoint")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow::anyhow!("missing token_endpoint"))?
+            .to_string(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// HTML helpers
+// ---------------------------------------------------------------------------
+
+fn success_page(matrix_base_url: &str) -> String {
+    // Redirect to the app root, not /studio/ — StrikeHub is the shell.
+    let home_url = format!("{}/", matrix_base_url.trim_end_matches('/'));
+    format!(
+        r#"<!DOCTYPE html><html><head><meta charset="utf-8">
+<title>StrikeHub - Signed In</title>
+<meta http-equiv="refresh" content="0;url={home_url}">
+<style>
+  body {{ font-family: system-ui, sans-serif; display: flex; align-items: center;
+         justify-content: center; min-height: 100vh; margin: 0;
+         background: #1a1a1a; color: #e0e0e0; }}
+  .container {{ text-align: center; max-width: 400px; padding: 2rem; }}
+  h2 {{ margin-bottom: 1rem; font-weight: 600; color: #4ade80; }}
+  .status {{ color: #888; font-size: 14px; }}
+  a {{ color: #4ade80; }}
+</style></head><body>
+<script>window.location.replace('{home_url}');</script>
+<div class="container"><h2>Signed in!</h2><p class="status">Redirecting…</p></div>
+</body></html>"#
+    )
+}
+
+/// Escape a string for safe embedding inside a JavaScript single-quoted
+/// string literal.  Handles quote breakout, backslash injection, newlines,
+/// and `</script>` tag injection.
+pub fn js_string_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\0' => out.push_str("\\x00"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            '<' => out.push_str("\\x3c"),
+            '>' => out.push_str("\\x3e"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#x27;")
+}
+
+fn error_page(message: &str) -> String {
+    let safe_message = html_escape(message);
+    format!(
+        r#"<!DOCTYPE html><html><head><meta charset="utf-8">
+<title>StrikeHub - Sign-in Error</title>
+<style>
+  body {{ font-family: system-ui, sans-serif; display: flex; align-items: center;
+         justify-content: center; min-height: 100vh; margin: 0;
+         background: #1a1a1a; color: #e0e0e0; }}
+  .container {{ text-align: center; max-width: 500px; padding: 2rem; }}
+  h2 {{ margin-bottom: 1rem; font-weight: 600; color: #f87171; }}
+  .status {{ color: #888; font-size: 14px; }}
+</style></head><body>
+<div class="container"><h2>Sign-in failed</h2><p class="status">{}</p></div>
+</body></html>"#,
+        safe_message
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Serde types
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct CbQuery {
+    code: Option<String>,
+    #[allow(dead_code)]
+    state: Option<String>,
+    error: Option<String>,
+    error_description: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -863,362 +1221,4 @@ mod tests {
         handle.abort();
         wait_for_port_free(port).await;
     }
-}
-
-/// Generate a random 32-byte code verifier, base64url-encoded (no padding).
-fn generate_code_verifier() -> String {
-    use base64::Engine;
-    use rand::RngCore;
-    let mut buf = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut buf);
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf)
-}
-
-/// Compute the S256 code challenge: base64url(sha256(code_verifier)).
-fn generate_code_challenge(verifier: &str) -> String {
-    use base64::Engine;
-    let digest = sha2::Sha256::digest(verifier.as_bytes());
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest)
-}
-
-/// Shared state passed to the OAuth callback handler.
-struct CallbackState {
-    client: reqwest::Client,
-    token_endpoint: String,
-    client_id: String,
-    redirect_uri: String,
-    code_verifier: String,
-    tx: mpsc::Sender<OAuthResult>,
-    matrix_base_url: String,
-}
-
-/// Handle the OAuth callback: exchange the authorization code for tokens server-side.
-async fn handle_oauth_callback(
-    Query(query): Query<CbQuery>,
-    state: Arc<CallbackState>,
-) -> Html<String> {
-    // Check for errors from Keycloak
-    if let Some(ref err) = query.error {
-        let desc = query
-            .error_description
-            .as_deref()
-            .unwrap_or("Unknown error");
-        tracing::error!("OAuth error: {} — {}", err, desc);
-        return Html(error_page(&format!(
-            "Authentication error: {} — {}",
-            err, desc
-        )));
-    }
-
-    let code = match query.code {
-        Some(ref c) => c.clone(),
-        None => {
-            tracing::error!("OAuth callback: no authorization code received");
-            return Html(error_page(
-                "No authorization code received. Please try again.",
-            ));
-        }
-    };
-
-    tracing::info!("OAuth callback received authorization code, exchanging for tokens...");
-
-    // Exchange authorization code + PKCE verifier for tokens server-side
-    let resp = state
-        .client
-        .post(&state.token_endpoint)
-        .form(&[
-            ("grant_type", "authorization_code"),
-            ("code", &code),
-            ("client_id", &state.client_id),
-            ("redirect_uri", &state.redirect_uri),
-            ("code_verifier", &state.code_verifier),
-        ])
-        .send()
-        .await;
-
-    let resp = match resp {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::error!("Token exchange request failed: {}", e);
-            return Html(error_page(&format!("Token exchange failed: {}", e)));
-        }
-    };
-
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        tracing::error!("Token exchange failed: {} — {}", status, body);
-        return Html(error_page(&format!(
-            "Token exchange failed: {} — {}",
-            status, body
-        )));
-    }
-
-    let body: serde_json::Value = match resp.json().await {
-        Ok(b) => b,
-        Err(e) => {
-            tracing::error!("Failed to parse token response: {}", e);
-            return Html(error_page(&format!(
-                "Failed to parse token response: {}",
-                e
-            )));
-        }
-    };
-
-    let access_token = match body.get("access_token").and_then(|v| v.as_str()) {
-        Some(t) => t.to_string(),
-        None => {
-            tracing::error!("No access_token in token response");
-            return Html(error_page("No access_token in token response"));
-        }
-    };
-
-    let refresh_token = body
-        .get("refresh_token")
-        .and_then(|v| v.as_str())
-        .map(String::from);
-
-    tracing::info!("Token exchange successful");
-
-    // Send the tokens to the waiting OAuth flow (mpsc(1) — first send wins,
-    // duplicates from browser redirect replays are silently ignored).
-    match state.tx.try_send(OAuthResult {
-        access_token,
-        refresh_token,
-        token_endpoint: state.token_endpoint.clone(),
-        client_id: state.client_id.clone(),
-        server_handle: None, // set by the caller after recv
-    }) {
-        Ok(()) => tracing::info!("OAuth result sent to receiver"),
-        Err(mpsc::error::TrySendError::Full(_)) => {
-            tracing::info!("OAuth result already buffered (duplicate callback, ignoring)");
-        }
-        Err(mpsc::error::TrySendError::Closed(_)) => {
-            tracing::error!("OAuth receiver dropped — sign-in task was cancelled");
-        }
-    }
-
-    Html(success_page(&state.matrix_base_url))
-}
-
-// ---------------------------------------------------------------------------
-// Keycloak discovery
-// ---------------------------------------------------------------------------
-
-/// Keycloak discovery info from Matrix publicConfig.
-struct KeycloakConfig {
-    url: String,
-    realm: String,
-    client_id: String,
-}
-
-struct OidcEndpoints {
-    authorization_endpoint: String,
-    token_endpoint: String,
-}
-
-/// POST a GraphQL query with retry + linear backoff.
-///
-/// Transient connect/DNS/TLS failures ("error sending request") previously
-/// aborted the whole sign-in flow after a single attempt, dumping the user
-/// back on the sign-in screen. Retry a few times before giving up.
-async fn gql_post_with_retry(
-    client: &reqwest::Client,
-    url: &str,
-    query: &serde_json::Value,
-    attempts: u32,
-) -> anyhow::Result<reqwest::Response> {
-    let mut last: Option<reqwest::Error> = None;
-    for attempt in 1..=attempts {
-        match client
-            .post(url)
-            .header("Content-Type", "application/json")
-            .json(query)
-            .send()
-            .await
-        {
-            Ok(r) => return Ok(r),
-            Err(e) => {
-                tracing::warn!(
-                    "GraphQL POST to {} failed (attempt {}/{}): {}",
-                    url,
-                    attempt,
-                    attempts,
-                    e
-                );
-                last = Some(e);
-                if attempt < attempts {
-                    tokio::time::sleep(std::time::Duration::from_millis(700 * attempt as u64))
-                        .await;
-                }
-            }
-        }
-    }
-    Err(anyhow::anyhow!(
-        "request failed after {} attempts: {}",
-        attempts,
-        last.map(|e| e.to_string())
-            .unwrap_or_else(|| "unknown".to_string())
-    ))
-}
-
-async fn discover_keycloak(
-    client: &reqwest::Client,
-    matrix_base: &str,
-) -> anyhow::Result<KeycloakConfig> {
-    let url = format!("{}/api/v1alpha/graphql", matrix_base);
-    let query = serde_json::json!({
-        "query": "query { publicConfig { keycloak { url realm clientId } } }"
-    });
-
-    let resp = gql_post_with_retry(client, &url, &query, 4).await?;
-
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        anyhow::bail!("publicConfig query failed: {} — {}", status, body);
-    }
-
-    let body: serde_json::Value = resp.json().await?;
-    let kc = body
-        .pointer("/data/publicConfig/keycloak")
-        .ok_or_else(|| anyhow::anyhow!("publicConfig response missing keycloak field"))?;
-
-    Ok(KeycloakConfig {
-        url: kc
-            .get("url")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow::anyhow!("keycloak.url missing"))?
-            .trim_end_matches('/')
-            .to_string(),
-        realm: kc
-            .get("realm")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow::anyhow!("keycloak.realm missing"))?
-            .to_string(),
-        client_id: kc
-            .get("clientId")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow::anyhow!("keycloak.clientId missing"))?
-            .to_string(),
-    })
-}
-
-async fn fetch_oidc_config(
-    client: &reqwest::Client,
-    keycloak_url: &str,
-    realm: &str,
-) -> anyhow::Result<OidcEndpoints> {
-    let url = format!(
-        "{}/realms/{}/.well-known/openid-configuration",
-        keycloak_url, realm
-    );
-    let resp = client.get(&url).send().await?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        anyhow::bail!("OIDC well-known fetch failed: {} — {}", status, body);
-    }
-    let body: serde_json::Value = resp.json().await?;
-    Ok(OidcEndpoints {
-        authorization_endpoint: body
-            .get("authorization_endpoint")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow::anyhow!("missing authorization_endpoint"))?
-            .to_string(),
-        token_endpoint: body
-            .get("token_endpoint")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow::anyhow!("missing token_endpoint"))?
-            .to_string(),
-    })
-}
-
-// ---------------------------------------------------------------------------
-// HTML helpers
-// ---------------------------------------------------------------------------
-
-fn success_page(matrix_base_url: &str) -> String {
-    // Redirect to the app root, not /studio/ — StrikeHub is the shell.
-    let home_url = format!("{}/", matrix_base_url.trim_end_matches('/'));
-    format!(
-        r#"<!DOCTYPE html><html><head><meta charset="utf-8">
-<title>StrikeHub - Signed In</title>
-<meta http-equiv="refresh" content="0;url={home_url}">
-<style>
-  body {{ font-family: system-ui, sans-serif; display: flex; align-items: center;
-         justify-content: center; min-height: 100vh; margin: 0;
-         background: #1a1a1a; color: #e0e0e0; }}
-  .container {{ text-align: center; max-width: 400px; padding: 2rem; }}
-  h2 {{ margin-bottom: 1rem; font-weight: 600; color: #4ade80; }}
-  .status {{ color: #888; font-size: 14px; }}
-  a {{ color: #4ade80; }}
-</style></head><body>
-<script>window.location.replace('{home_url}');</script>
-<div class="container"><h2>Signed in!</h2><p class="status">Redirecting…</p></div>
-</body></html>"#
-    )
-}
-
-/// Escape a string for safe embedding inside a JavaScript single-quoted
-/// string literal.  Handles quote breakout, backslash injection, newlines,
-/// and `</script>` tag injection.
-pub fn js_string_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '\'' => out.push_str("\\'"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\0' => out.push_str("\\x00"),
-            '\u{2028}' => out.push_str("\\u2028"),
-            '\u{2029}' => out.push_str("\\u2029"),
-            '<' => out.push_str("\\x3c"),
-            '>' => out.push_str("\\x3e"),
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
-fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#x27;")
-}
-
-fn error_page(message: &str) -> String {
-    let safe_message = html_escape(message);
-    format!(
-        r#"<!DOCTYPE html><html><head><meta charset="utf-8">
-<title>StrikeHub - Sign-in Error</title>
-<style>
-  body {{ font-family: system-ui, sans-serif; display: flex; align-items: center;
-         justify-content: center; min-height: 100vh; margin: 0;
-         background: #1a1a1a; color: #e0e0e0; }}
-  .container {{ text-align: center; max-width: 500px; padding: 2rem; }}
-  h2 {{ margin-bottom: 1rem; font-weight: 600; color: #f87171; }}
-  .status {{ color: #888; font-size: 14px; }}
-</style></head><body>
-<div class="container"><h2>Sign-in failed</h2><p class="status">{}</p></div>
-</body></html>"#,
-        safe_message
-    )
-}
-
-// ---------------------------------------------------------------------------
-// Serde types
-// ---------------------------------------------------------------------------
-
-#[derive(Deserialize)]
-struct CbQuery {
-    code: Option<String>,
-    #[allow(dead_code)]
-    state: Option<String>,
-    error: Option<String>,
-    error_description: Option<String>,
 }
