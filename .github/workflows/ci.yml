@@ -121,6 +121,14 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+  # Build DMG runs on main only, so test its script here for every PR.
+  build-dmg-script:
+    name: DMG script tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash scripts/test-build-dmg.sh
+
   build-dmg:
     name: Build DMG (${{ matrix.arch }})
     if: github.repository_owner == 'Strike48-public' && github.ref == 'refs/heads/main'

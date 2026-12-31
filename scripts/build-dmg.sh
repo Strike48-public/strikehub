@@ -116,12 +116,32 @@ mkdir -p "$STAGING_DIR"
 cp -R "$APP_DIR" "$STAGING_DIR/"
 ln -s /Applications "$STAGING_DIR/Applications"
 
-# Create the DMG
+# Create the DMG. hdiutil sometimes fails with "Resource busy" on a CI runner and
+# works on a later try, so retry that error only. Any other error stops the build.
+MAX_ATTEMPTS=5
+HDIUTIL_ERR="$(mktemp)"
+trap 'rm -f "$HDIUTIL_ERR"' EXIT
+
 echo "Creating DMG..."
-hdiutil create -volname "$APP_NAME" \
+attempt=1
+until hdiutil create -volname "$APP_NAME" \
     -srcfolder "$STAGING_DIR" \
     -ov -format UDZO \
-    "$DMG_NAME"
+    "$DMG_NAME" 2>"$HDIUTIL_ERR"; do
+    cat "$HDIUTIL_ERR" >&2
+    if ! grep -q "Resource busy" "$HDIUTIL_ERR"; then
+        exit 1
+    fi
+    if [ "$attempt" -ge "$MAX_ATTEMPTS" ]; then
+        echo "hdiutil was still busy after $MAX_ATTEMPTS attempts" >&2
+        exit 1
+    fi
+    delay=$((attempt * 10))
+    echo "hdiutil was busy (attempt $attempt of $MAX_ATTEMPTS), trying again in ${delay}s..."
+    sleep "$delay"
+    attempt=$((attempt + 1))
+done
+cat "$HDIUTIL_ERR" >&2
 
 # Clean up
 rm -rf "$APP_DIR" "$STAGING_DIR"
