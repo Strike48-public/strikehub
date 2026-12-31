@@ -148,7 +148,8 @@ launches use the cached version and check for updates in the background.
 
 ### CI / AppImage Bundling
 
-When you push a tag to trigger a release, CI downloads connectors and bundles
+When a release runs (a manual dispatch of the Release workflow, see
+[docs/RELEASING.md](docs/RELEASING.md)), CI downloads connectors and bundles
 them into the release artifact. The `build-appimage-with-connectors.sh` script
 does the same for local AppImage builds.
 
