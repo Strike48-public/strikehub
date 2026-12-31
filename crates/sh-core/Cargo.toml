@@ -54,6 +54,10 @@ windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_Securit
 
 # Same crate for the KILL_ON_CLOSE end-to-end probe (tests/job_kill_on_close.rs
 # drives real CreateProcessW/ResumeThread around the production job API).
+[dev-dependencies]
+# Observe what connector output forwards to StrikeHub's tracing subscriber.
+tracing-subscriber.workspace = true
+
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
